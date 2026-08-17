@@ -1,0 +1,635 @@
+#!/bin/bash
+# Daily supply-chain attack scan
+# Scans $HOME (not the entire machine) for known Shai-Hulud / npm supply-chain IoCs
+# 2026-08-07: 原註解寫 "entire machine" 與 SCAN_ROOT="$HOME" 矛盾，且它是 README
+# 那句不實宣稱的源頭——改對 README 而不改這裡，下一輪重寫文件的人照樣會被帶偏。
+# Writes alerts to ~/.claude/security-scan-alerts.txt, full log to ~/.claude/security-scan.log
+
+set +e
+SCAN_ROOT="$HOME"
+LOG_FINAL="$HOME/.claude/security-scan.log"
+ALERTS_FINAL="$HOME/.claude/security-scan-alerts.txt"
+# 2026-08-07(Phase 4 #13)：掃描期間寫 .partial，全部跑完才原子換上。
+# 舊版一開始就 truncate 正式檔：長掃描期間開的 session 看不到任何舊告警，
+# 中途 crash 更是永久丟失上一輪結果（告警檔是這個防線唯一的輸出）。
+LOG="$LOG_FINAL.partial"
+ALERTS="$ALERTS_FINAL.partial"
+TIMESTAMP_FILE="$HOME/.claude/.security-scan-last-run"
+START_TIMESTAMP_FILE="$HOME/.claude/.security-scan-last-start"
+LOCK_DIR="$HOME/.claude/.security-scan.lock"
+STALE_LOCK_SECONDS=$((2 * 3600))
+# 硬上限：即使 PID 看起來活著（可能是回捲重用的無關 process），超過這個時間
+# 一律回收鎖。正常掃描遠短於此。
+HARD_STALE_SECONDS=$((12 * 3600))
+SCAN_DEGRADED=0   # 任一必要階段失敗即置 1；為 1 時不寫完成時間戳（下輪會重試）
+
+# 2026-08-07(Phase 4 #14)：狀態檔不得是 symlink。被污染的套件或失控 agent
+# 只要在這些可預測路徑放 symlink，掃描就會沿著它截斷任意檔案，或讓
+# SessionStart 把攻擊者選定的檔案內容當成告警印出來。
+# 這些檔案全部由本腳本擁有，發現 symlink 一律移除並記錄（不是使用者的資產）。
+# round D 修正：偵測與移除延到「拿到鎖之後」才做。原本放在搶鎖之前，於是
+# 搶不到鎖的那個 process 會把 symlink 移除、然後 exit——攻擊跡證被靜默清掉，
+# 告警（在鎖之後才發得出來）一個字都沒有（verifier 實測）。
+_check_state_symlinks() {
+  for _st in "$LOG_FINAL" "$ALERTS_FINAL" "$TIMESTAMP_FILE" "$START_TIMESTAMP_FILE" \
+             "$LOG" "$ALERTS"; do
+    if [ -L "$_st" ]; then
+      rm -f "$_st" 2>/dev/null
+      _SYMLINK_FOUND="${_SYMLINK_FOUND}${_st} "
+    fi
+  done
+}
+
+# 節流原子化(2026-07-31 codex 深修):mkdir 是跨平台(BSD/GNU 皆同)原子操作，
+# 取代舊版「只寫 timestamp、靠 age 判斷」的節流——舊版非原子，同一瞬間開兩個
+# session 仍可能雙跑並互相截斷/交錯同一份 log/alerts 檔。搶不到鎖就直接
+# exit 0，不動任何檔案(含不 truncate 既有 ALERTS，讓上一輪結果留著)。
+_lock_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
+
+_lock_owner_alive() {
+  local pid
+  pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;   # 沒有 PID 或格式不對 → 當作死的
+  esac
+  kill -0 "$pid" 2>/dev/null
+}
+
+acquire_lock() {
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+    return 0
+  fi
+  # 陳舊鎖回收:鎖目錄 mtime 距今 > 2 小時視為上次非正常結束(如 crash)的殘留，
+  # 回收後重試一次。回收失敗(例如被另一個 session 同時搶走)就放棄本輪。
+  if [ -d "$LOCK_DIR" ]; then
+    local now age
+    now=$(date +%s)
+    age=$(( now - $(_lock_mtime "$LOCK_DIR") ))
+    # 2026-08-07(Phase 4 #35)：先看 owner 還活著沒。舊版純靠 mtime，
+    # 一個跑超過 2 小時的正常掃描會被誤判成陳舊鎖而遭回收，於是兩份掃描
+    # 同時寫同一份 log/alerts。活著就放棄本輪，死了才回收。
+    #
+    # round D 修正：PID 存活不能是唯一判準。macOS 的 PID 會回捲重用——
+    # SIGKILL 留下的鎖一旦撞上被別的 process 重用的 PID，就變成「永遠有人
+    # 在跑」，掃描永久靜默停擺（verifier 實測：連 log/alerts 檔都不再產生）。
+    # 所以保留一個硬上限：超過 HARD_STALE 一律回收，不管 PID 說什麼。
+    if _lock_owner_alive && [ "$age" -le "$HARD_STALE_SECONDS" ]; then
+      return 1
+    fi
+    if [ "$age" -gt "$STALE_LOCK_SECONDS" ]; then
+      rm -f "$LOCK_DIR/pid" 2>/dev/null
+      rmdir "$LOCK_DIR" 2>/dev/null
+      if mkdir "$LOCK_DIR" 2>/dev/null; then
+        echo $$ > "$LOCK_DIR/pid" 2>/dev/null
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+if ! acquire_lock; then
+  exit 0
+fi
+# 中止時清掉 .partial（沒發布就不算數），並釋放鎖
+trap 'rm -f "$LOG" "$ALERTS" 2>/dev/null; rm -f "$LOCK_DIR/pid" 2>/dev/null; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+
+# start 時間寫入新檔(2026-07-31):hook 的節流判斷取 last-start 與 last-run
+# 兩者較新者，避免「掃描仍在進行中」或「剛 crash、只有 start 沒有 run」時
+# 被誤判成已超過 24h 而重複觸發。完成時間仍寫 TIMESTAMP_FILE(檔名不變、
+# 對只看 last-run 的舊邏輯向後相容)。
+_check_state_symlinks
+
+date +%s > "$START_TIMESTAMP_FILE"
+
+# 開新的 .partial（正式檔在本輪結束前維持上一輪內容）
+{
+  echo "=== Security scan started: $(date '+%Y-%m-%d %H:%M:%S') ==="
+} > "$LOG"
+: > "$ALERTS"
+
+alert() {
+  echo "[ALERT] $1" | tee -a "$ALERTS" >> "$LOG"
+}
+
+info() {
+  echo "[info] $1" >> "$LOG"
+}
+
+# 2026-08-07(Phase 4 #17)：set +e 讓失敗階段靜默跳過，卻照樣寫完成時間戳
+# ——結果是「零告警的假成功」再節流 24 小時。必要工具缺席即標記降級。
+degrade() {
+  SCAN_DEGRADED=1
+  alert "掃描降級：$1（本輪不寫完成時間戳，下次 session 會重試）"
+}
+
+for _req in find grep sed tee; do   # alert() 用 tee，缺席會讓所有告警靜默丟失
+  command -v "$_req" >/dev/null 2>&1 || degrade "必要工具缺席：$_req"
+done
+
+if [ -n "${_SYMLINK_FOUND:-}" ]; then
+  alert "狀態檔曾是 symlink，已移除（可能是攻擊或誤設）：${_SYMLINK_FOUND}"
+fi
+
+# 1. Suspicious hooks / commands in Claude/Codex config files
+info "Checking AI tool config files for injection..."
+for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" "$HOME/.claude.json" "$HOME/.codex/config.toml"; do
+  [ -f "$f" ] || continue
+  if grep -qE "curl[^\"]*\|[[:space:]]*(sh|bash)|wget[^\"]*\|[[:space:]]*(sh|bash)|eval[[:space:]]*\(?[[:space:]]*atob|webhook\.site/bb8ca5f6|shai.?hulud|trufflehog.*upload|\.onion|ngrok\.io|getsession\.org|git-tanstack\.com|transformers\.pyz|setup\.mjs|router_runtime\.js" "$f" 2>/dev/null; then
+    alert "Suspicious pattern in $f"
+  fi
+done
+
+# 1b. Known backdoor file paths (TanStack/Mistral Nov 2025 wave)
+info "Checking for known backdoor files (TanStack/Mistral attack)..."
+for f in "$HOME/.claude/setup.mjs" "$HOME/.claude/router_runtime.js" "$HOME/.vscode/setup.mjs" "$HOME/.vscode-insiders/setup.mjs" "/tmp/transformers.pyz"; do
+  if [ -e "$f" ]; then
+    alert "Known backdoor file present: $f"
+  fi
+done
+
+# 2. VS Code tasks.json injection check
+info "Checking VS Code tasks.json files..."
+for f in "$HOME/.vscode/tasks.json" "$HOME/.vscode-insiders/tasks.json"; do
+  if [ -f "$f" ]; then
+    if grep -qE "curl[^\"]*\|[[:space:]]*(sh|bash)|base64[[:space:]]*-d|eval[[:space:]]*\(?[[:space:]]*atob|webhook\.site|shai.?hulud" "$f" 2>/dev/null; then
+      alert "Suspicious pattern in $f"
+    else
+      info "$f present but clean"
+    fi
+  fi
+done
+find "$SCAN_ROOT" -maxdepth 6 -type f -path "*/.vscode/tasks.json" -not -path "*/node_modules/*" -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  if grep -qE "curl[^\"]*\|[[:space:]]*(sh|bash)|base64[[:space:]]*-d.*\|.*sh|webhook\.site|shai.?hulud" "$f" 2>/dev/null; then
+    alert "Suspicious tasks.json: $f"
+  fi
+done
+
+# 3. Shell init files for backdoor lines
+info "Checking shell init files..."
+for f in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.zprofile" "$HOME/.profile" "$HOME/.zshenv" "$HOME/.bash_profile"; do
+  [ -f "$f" ] || continue
+  if grep -qE "curl[^|]*\|[[:space:]]*(sh|bash)|wget[^|]*\|[[:space:]]*(sh|bash)|webhook\.site|shai.?hulud|trufflehog|0xthx|/tmp/processor" "$f" 2>/dev/null; then
+    alert "Suspicious line in shell init: $f"
+  fi
+done
+
+# 4. npm registry hijack check
+info "Checking npm registry..."
+if command -v npm >/dev/null 2>&1; then
+  REG=$(npm config get registry 2>/dev/null)
+  if [ "$REG" != "https://registry.npmjs.org/" ] && [ -n "$REG" ]; then
+    alert "npm registry is NOT official: $REG"
+  fi
+fi
+if [ -f "$HOME/.npmrc" ]; then
+  # (2026-07-31 codex review ×2: BSD grep 不支援 (?!…) lookahead;且 substring
+  # 濾法會放過 registry.npmjs.org.evil.example。改抓值後「精確比對」官方值,
+  # 尾斜線正規化。)
+  bad_reg=$(grep -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
+    | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//; s:/+$::' \
+    | grep -v -x "https://registry.npmjs.org" | head -3 | tr '\n' ' ')
+  if [ -n "$bad_reg" ]; then
+    alert "Custom registry in ~/.npmrc — verify: $bad_reg"
+  fi
+fi
+
+# 5. Known poisoned package names — search all package.json
+info "Scanning package.json files for known poisoned packages..."
+# @tanstack — only the 42 router/start-related packages are compromised
+TANSTACK_BAD='@tanstack/(arktype-adapter|eslint-plugin-router|eslint-plugin-start|history|nitro-v2-vite-plugin|react-router|react-router-devtools|react-router-ssr-query|react-start|react-start-client|react-start-rsc|react-start-server|router-cli|router-core|router-devtools|router-devtools-core|router-generator|router-plugin|router-ssr-query-core|router-utils|router-vite-plugin|solid-router|solid-router-devtools|solid-router-ssr-query|solid-start|solid-start-client|solid-start-server|start-client-core|start-fn-stubs|start-plugin-core|start-server-core|start-static-server-functions|start-storage-context|valibot-adapter|virtual-file-routes|vue-router|vue-router-devtools|vue-router-ssr-query|vue-start|vue-start-client|vue-start-server|zod-adapter)'
+MISTRAL_BAD='@mistralai/(mistralai|mistralai-azure|mistralai-gcp)'
+POISONED="\"@ctrl/tinycolor\"|\"@crowdstrike/[^\"]*\"|\"@nestjs/devtools-integration\"|\"@ahmedhfarag/ngx-perfect-scrollbar\"|\"@ahmedhfarag/ngx-virtual-scroller\"|\"@react-native-aria/[^\"]*\"|\"json-rules-engine-simplified\"|\"rxnt-authentication\"|\"rxnt-healthchecks-nestjs\"|\"rxnt-kue\"|\"ngx-toastr\"|\"ng2-toastr\"|\"@bamboohrhrms/bamboohr-api\"|${TANSTACK_BAD}|${MISTRAL_BAD}|@uipath/[^\"@]*|@squawk/[^\"@]*|@tallyui/[^\"@]*|@beproduct/nestjs-auth|@draftauth/(client|core)|@draftlab/(auth|auth-router|db)|@supersurkhet/(cli|sdk)|@taskflow-corp/cli|@tolka/cli|@mesadev/(rest|saguaro|sdk)|@ml-toolkit-ts/(preprocessing|xgboost)|@dirigible-ai/sdk|@opensearch-project/opensearch|\"(agentwork-cli|cmux-agent-mcp|cross-stitch|git-branch-selector|git-git-git|ml-toolkit-ts|nextmove-mcp|safe-action|ts-dna|wot-api|guardrails-ai)\""
+
+find "$SCAN_ROOT" -type f -name "package.json" -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' pkg; do
+  if grep -ohE "$POISONED" "$pkg" 2>/dev/null | head -1 | grep -q .; then
+    match=$(grep -ohE "$POISONED" "$pkg" 2>/dev/null | head -3 | tr '\n' ',')
+    alert "Direct dep in possibly-affected family: $pkg → $match (verify version)"
+  fi
+done
+
+# 5b. Python requirements files
+info "Scanning Python requirements files for compromised PyPI packages..."
+find "$SCAN_ROOT" -type f \( -name "requirements*.txt" -o -name "Pipfile" -o -name "Pipfile.lock" \
+     -o -name "pyproject.toml" -o -name "poetry.lock" -o -name "uv.lock" \) \
+     -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "*/site-packages/*" \
+     -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  # 2026-08-07(Phase 4 #19)：舊版兩條 regex 漏很多真實寫法——
+  #   requirements: `mistralai==1.0` 有涵蓋，但 `mistral_ai` / `Mistralai` 沒有
+  #     （PyPI 名稱正規化把 -、_、. 視為等價且不分大小寫）
+  #   pyproject 陣列: `"mistralai>=1.0"` 不符 ['"]name['"]（引號內還有版本號）
+  #   Pipfile: `mistralai = "*"` 不符 ^name[=<>!~]（名稱與 = 之間有空白）
+  #   lock 檔: uv.lock / poetry.lock / Pipfile.lock 根本沒被掃（transitive 全漏）
+  # 名稱樣式統一成「分隔符任意、不分大小寫」，並允許名稱後接空白或版本運算子。
+  _PY_BAD='(mistral[-_.]?ai|guardrails[-_.]?ai)'
+  if grep -qiE "^[[:space:]]*${_PY_BAD}[[:space:]]*([=<>!~[]|$)" "$f" 2>/dev/null \
+     || grep -qiE "['\"]${_PY_BAD}([=<>!~\[][^'\"]*)?['\"]" "$f" 2>/dev/null \
+     || grep -qiE "^[[:space:]]*name[[:space:]]*=[[:space:]]*['\"]${_PY_BAD}['\"]" "$f" 2>/dev/null; then
+    alert "Possibly-affected PyPI package in $f (verify version)"
+  fi
+done
+
+# 5c. Lockfile scan — catches transitive dependencies (per-entry, 2026-07-31 深修)
+info "Scanning lockfiles for transitive deps in affected families (per-entry)..."
+# Known clean SRI tokens (mistralai 1.10.0 / 1.14.1) — full "algo-base64" form,
+# '|' 分隔(base64 字母表不含 '|',分隔安全)。純字面值,不再是 regex,不需要
+# 對 + 做逃逸(2026-07-31 codex round-4:舊版把它當 regex 片段比對,對「乾淨
+# digest 混雜額外 token」的情況會誤判成乾淨——SRI 語意要求每個 token 都在
+# 已知乾淨集合裡,見下方 python 段 is_clean_mistral())。Add yours if verified.
+KNOWN_CLEAN_SRI='sha512-tdIgWs4Le8vpvPiUEWne6tK0qbVc+jMenujnvTqOjogrJUsCSQhus0tHTU1avDDh5//Rq2dFgP9mWRAdIEoBqg==|sha512-IiLmmZFCCTReQgPAT33r7KQ1nYo5JPdvGkrkZqA8qQ2qB1GHgs5LoP5K2ICyrjnpw2n8oSxMM/VP+liiKcGNlQ=='
+BAD_SHA_HASH="ce7e4199506959fd7a71b64209b2c07b9c82e53a946aa7d78298dc9249230d01"
+# (2026-07-31 codex 深修:改成逐 lockfile 呼叫嵌入的 python3,對每個受影響家族
+# 命中的「條目」獨立判定 CRITICAL/ALERT/INFO(clean hash 只綁定到該條目本身),
+# 取代舊版整檔級抑制(同檔「乾淨版＋未知版 mistral」會一起被誤壓)。判定輸入
+# 不截斷(舊版 head -5 只截顯示,新版不受此限)。python 純 stdlib、失敗即
+# PARSE_FAILED,由 bash 端轉成「檔案級 alert、不做任何抑制」的保守 fallback。
+#
+# quote-agnostic fallback pattern(2026-07-31 codex round-4):$POISONED 含字面
+# 雙引號當邊界,是為了對 package-lock.json 這種「值必被雙引號包住」的 JSON
+# 文字設計。pnpm-lock.yaml/yarn.lock 常見無引號寫法(如 `/@ctrl/tinycolor@1.4.3:`),
+# 兩個 fallback 路徑(python 缺席、逐檔 parse 失敗)若直接沿用 $POISONED 會漏。
+# 用跟 python 端相同的兩步轉換(先把只排除引號的萬用類別換成 .*,再刪剩餘引號)
+# 產生一份 quote-agnostic 版本,兩個 fallback 路徑共用。
+POISONED_NOQUOTE=$(printf '%s' "$POISONED" | sed -e 's/\[\^"\]\*/.*/g' -e 's/"//g')
+
+_lockfile_fallback_alert() {
+  local lock="$1" reason="$2"
+  local hits
+  hits=$(grep -ohE "$POISONED_NOQUOTE" "$lock" 2>/dev/null | sort -u | tr '\n' ',')
+  if [ -n "$hits" ]; then
+    alert "$reason — conservative file-level fallback (no suppression): $lock -> $hits (verify manually)"
+  fi
+}
+
+# SECURITY_SCAN_FORCE_NO_PYTHON=1(2026-07-31 測試鉤子,比照 SKIP_AUDIT 風格):
+# 強制走「python3 不存在」的保守 fallback 分支,讓 gate-tests.py 能在有
+# python3 的機器上也測到這條路徑。正常執行不受影響。
+if [ "${SECURITY_SCAN_FORCE_NO_PYTHON:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
+  find "$SCAN_ROOT" -type f \( -name "package-lock.json" -o -name "pnpm-lock.yaml" -o -name "yarn.lock" \) -not -path "*/Library/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
+    py_out=$(SCAN_POISONED_RAW="$POISONED" SCAN_KNOWN_CLEAN_SRI="$KNOWN_CLEAN_SRI" SCAN_BAD_HASH="$BAD_SHA_HASH" python3 - "$lock" <<'PY' 2>>"$LOG"
+import sys, re, os, json
+
+lock = sys.argv[1]
+poisoned_raw = os.environ.get("SCAN_POISONED_RAW", "")
+clean_sri_raw = os.environ.get("SCAN_KNOWN_CLEAN_SRI", "")
+bad_hash = os.environ.get("SCAN_BAD_HASH", "")
+
+# POISONED 是為了「對 lockfile 原始文字」grep 設計的(含字面雙引號當邊界)。
+# 轉成「對已抽出的純套件名字串」做 fullmatch 用的版本,順序不可換:
+#   1. 先把「只排除雙引號」的萬用類別 [^"]* 換成 .*(抽出後已無引號邊界;
+#      若直接刪掉裡面的引號字元會留下語法不完整的 [^]*,讓後面整條正規
+#      表示式解析錯亂或編譯失敗,是靜默漏報的坑)。
+#   2. 再刪掉其餘純粹當邊界用的字面雙引號字元([^"@]* 這類仍保留 @ 排除,
+#      刪掉引號後變成合法的 [^@]*)。
+name_pattern = poisoned_raw.replace('[^"]*', '.*').replace('"', '')
+try:
+    name_re = re.compile(name_pattern)
+except re.error as e:
+    print(f"PARSE_FAILED:{lock}|name pattern compile error: {e}")
+    sys.exit(0)
+
+# 已知乾淨 SRI token 集合(2026-07-31 codex round-4:改字面字串比對,不用
+# regex——base64 的 + / 在 regex 裡有特殊意義,拿它當 regex 片段比對曾讓
+# 「乾淨 digest 混雜額外未知 token」被誤判成整條乾淨；SRI 語意要求
+# integrity 欄位裡「每一個」空白分隔的 token 都精確等於已知乾淨值)。
+clean_tokens = set(t for t in clean_sri_raw.split('|') if t)
+
+
+def is_hit(name):
+    return bool(name) and bool(name_re.fullmatch(name))
+
+
+def is_clean_mistral(name, integrity):
+    if not name.startswith("@mistralai/"):
+        return False
+    toks = (integrity or "").split()
+    if not toks:
+        return False
+    return all(t in clean_tokens for t in toks)
+
+
+def classify(name, label, integrity, version):
+    # 訊息文字本身要含可見的嚴重度字樣(不只是給 bash 端 case 分流用的內部
+    # 標籤)——CRITICAL 走字面 "CRITICAL: ..." 開頭,讓 alerts.txt 外觀可區分。
+    #
+    # bad_hash(ce7e4199...)是 advisory 引用的檔案雜湊,不是 SRI 格式,per-entry
+    # 對 integrity 欄位比對它幾乎必然 miss(2026-07-31 codex round-4)。改成
+    # 「條目任一欄位字串(name/version/integrity)含該 hex」就標 CRITICAL,
+    # 維持原本的 IoC 語意(這串字面文字出現在檔案任何角落都值得注意)。
+    # 主防線仍是本檔第 6 段對整份 lockfile 文字的 IoC grep;這裡是輔助,
+    # 補上「per-entry 也想標出是哪個套件條目」的可讀性。
+    blob = " ".join([name or "", version or "", integrity or ""])
+    if bad_hash and bad_hash in blob:
+        return "CRITICAL", f"CRITICAL: {lock} -> {label}: known-bad indicator (advisory hash) present in entry"
+    if is_clean_mistral(name, integrity):
+        return "INFO", f"{lock} -> {label}: integrity SRI token(s) all match known-clean set, suppressed"
+    return "ALERT", f"{lock} -> {label}: affected family, integrity unverified (verify manually)"
+
+
+entries = []  # (name, version, integrity)
+
+try:
+    if lock.endswith("package-lock.json"):
+        with open(lock, "r", encoding="utf-8", errors="strict") as f:
+            data = json.load(f)
+        pkgs = data.get("packages")
+        if isinstance(pkgs, dict):
+            # npm v2/v3 lockfile: packages is a dict keyed "node_modules/<name>"
+            # (possibly nested, e.g. "node_modules/a/node_modules/b").
+            for key, meta in pkgs.items():
+                if not isinstance(meta, dict):
+                    continue
+                name = meta.get("name")
+                if not name:
+                    if "node_modules/" in key:
+                        name = key.rsplit("node_modules/", 1)[-1]
+                    else:
+                        name = key
+                if not name:
+                    continue
+                entries.append((name, meta.get("version", ""), meta.get("integrity", "")))
+        else:
+            # npm v1 lockfile: nested "dependencies" tree.
+            def walk(d):
+                if not isinstance(d, dict):
+                    return
+                for name, meta in d.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    entries.append((name, meta.get("version", ""), meta.get("integrity", "")))
+                    if isinstance(meta.get("dependencies"), dict):
+                        walk(meta["dependencies"])
+            walk(data.get("dependencies"))
+    elif lock.endswith("pnpm-lock.yaml"):
+        with open(lock, "r", encoding="utf-8", errors="strict") as f:
+            lines = f.read().splitlines()
+        # Matches "  /@scope/name@1.2.3:", "  '@scope/name@1.2.3':", "  name@1.2.3:"
+        # (v5/v6/v9 key styles). Best-effort — no YAML lib available (stdlib-only).
+        # 2026-08-07(Phase 4 #18)：補 pnpm v5 的 `/@scope/name/1.2.3:` 形態
+        # （版本用斜線分隔，不是 @）。舊版只認 @ 形態，v5 lockfile 整份漏掉。
+        key_re = re.compile(
+            r"^\s*['\"]?/?(?P<name>@?[^@'\"\s:]+(?:/[^@'\"\s:]+)?)@(?P<version>[^:'\"\s]+)['\"]?:\s*$"
+        )
+        key_v5_re = re.compile(
+            r"^\s*['\"]?/(?P<name>@[^/'\"\s:]+/[^/'\"\s:]+|[^/'\"\s:]+)"
+            r"/(?P<version>[0-9][^:'\"\s]*)['\"]?:\s*$"
+        )
+        # 排除結尾 } / , (2026-07-31 codex round-4 測試抓到:pnpm 常見的
+        # flow-mapping 寫法 `resolution: {integrity: sha512-...}` 或
+        # `{integrity: sha512-..., dev: true}` 會讓 \S+ 把收尾的 }/, 也吃進
+        # token,SRI 精確比對就永遠對不上乾淨集合)。
+        # round-5 修正:抓「完整值」而非第一個 token——多 token integrity
+        # (clean + unknown)若只抓第一個,會被 all-tokens-clean 判定誤抑制。
+        # 值內允許空白,只在 , } ' " 停;存入前剝除引號與首尾空白。
+        integrity_re = re.compile(r"integrity:\s*['\"]?(?P<hash>[^,}'\"]+)")
+        n = len(lines)
+        i = 0
+        def _indent(line):
+            return len(line) - len(line.lstrip(" \t"))
+
+        while i < n:
+            # v5 先試：v6 的 `/@scope/name@1.2.3:` 餵給 key_re 會以錯誤分組
+            # 匹配 v5 的 `/@scope/name/1.2.3:`（name 變成 "/"、version 變成
+            # 整串），於是 v5 規則永遠輪不到。較具體的規則要排前面。
+            m = key_v5_re.match(lines[i]) or key_re.match(lines[i])
+            if m:
+                name = m.group("name")
+                version = m.group("version")
+                integrity = ""
+                key_indent = _indent(lines[i])
+                j = i + 1
+                # 2026-08-07(Phase 4 #18)：只掃「屬於本條目」的縮排區塊。
+                # 舊版一路往下掃到找到第一個 integrity 為止，跨過了下一個同層
+                # 條目——被投毒的條目會繼承後面某個乾淨套件的 SRI，於是被
+                # all-tokens-clean 判定誤抑制（漏報，最壞的一種錯）。
+                while j < n:
+                    line = lines[j]
+                    if line.strip() and _indent(line) <= key_indent:
+                        break          # 下一個同層或更外層的 key ⇒ 本條目結束
+                    im = integrity_re.search(line)
+                    if im:
+                        integrity = im.group("hash").strip().strip("'\"")
+                        break
+                    j += 1
+                entries.append((name, version, integrity))
+            i += 1
+    elif lock.endswith("yarn.lock"):
+        with open(lock, "r", encoding="utf-8", errors="strict") as f:
+            text = f.read()
+        blocks = re.split(r"\n\n+", text)
+        header_re = re.compile(r'^"?(?P<name>@?[^@,"\s]+(?:/[^@,"\s]+)?)@', re.M)
+        version_re = re.compile(r'version\s+"?(?P<version>[^"\s]+)"?')
+        # round-5 修正:yarn 舊版會寫多 token(sha512-… sha1-…),抓整行值
+        # 而非第一個 token,交給 all-tokens-clean 判定。
+        integrity_re = re.compile(r'integrity\s+"?(?P<hash>[^"\n]+)')
+        for block in blocks:
+            hm = header_re.search(block)
+            if not hm:
+                continue
+            name = hm.group("name")
+            vm = version_re.search(block)
+            im = integrity_re.search(block)
+            entries.append((name, vm.group("version") if vm else "",
+                            im.group("hash").strip() if im else ""))
+except Exception as e:
+    print(f"PARSE_FAILED:{lock}|{e.__class__.__name__}: {e}")
+    sys.exit(0)
+
+# 2026-08-07(Phase 4 #18)：解析出零條目時要當成失敗。舊版靜默回傳空結果，
+# bash 端看不到 PARSE_FAILED 就不會走保守 fallback，等於把「parser 看不懂這個
+# 格式」誤報成「這個 lockfile 乾淨」。
+if not entries:
+    print(f"PARSE_FAILED:{lock}|parsed zero entries (unrecognized lockfile shape?)")
+    sys.exit(0)
+
+for name, version, integrity in entries:
+    if not is_hit(name):
+        continue
+    label = f"{name}@{version}" if version else name
+    level, msg = classify(name, label, integrity, version)
+    print(f"{level}:{msg}")
+PY
+)
+    parse_failed=0
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      case "$line" in
+        CRITICAL:*) alert "${line#CRITICAL:}" ;;
+        ALERT:*) alert "${line#ALERT:}" ;;
+        INFO:*) info "${line#INFO:}" ;;
+        PARSE_FAILED:*) parse_failed=1; info "lockfile parse failed: ${line#PARSE_FAILED:}" ;;
+      esac
+    done <<< "$py_out"
+    if [ "$parse_failed" -eq 1 ]; then
+      _lockfile_fallback_alert "$lock" "Lockfile parse failed"
+    fi
+  done
+else
+  info "python3 not found — skipping per-entry lockfile parse, using conservative file-level fallback"
+  find "$SCAN_ROOT" -type f \( -name "package-lock.json" -o -name "pnpm-lock.yaml" -o -name "yarn.lock" \) -not -path "*/Library/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
+    _lockfile_fallback_alert "$lock" "python3 unavailable"
+  done
+fi
+
+# 6. String-level IoC scan in lockfiles and workflows
+info "Scanning for raw IoC strings..."
+IOC='shai-hulud|webhook\.site/bb8ca5f6-4175-45d2-b042|webhook\.site/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}|filev2\.getsession\.org|git-tanstack\.com|seed[123]\.getsession\.org|transformers\.pyz|ce7e4199506959fd7a71b64209b2c07b9c82e53a946aa7d78298dc9249230d01'
+find "$SCAN_ROOT" -maxdepth 7 -type f \( -name "package-lock.json" -o -name "yarn.lock" -o -name "pnpm-lock.yaml" -o -name "bun.lockb" \) -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  if grep -qE "$IOC" "$f" 2>/dev/null; then
+    alert "IoC string in lockfile: $f"
+  fi
+done
+find "$SCAN_ROOT" -maxdepth 7 -type f -path "*/.github/workflows/*" \( -name "*.yml" -o -name "*.yaml" \) -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  if [[ "$(basename "$f")" == shai-hulud* ]]; then
+    alert "Suspicious workflow filename: $f"
+  fi
+  if grep -qE "$IOC" "$f" 2>/dev/null; then
+    alert "IoC string in workflow: $f"
+  fi
+done
+
+# 7b. npm/pnpm audit on projects with lockfiles. High+critical only,
+# per-project weekly throttle, network-gated. Catches anything in the npm
+# advisory database that this hook's IoC list doesn't already cover.
+info "Running audit on projects with lockfiles (high+critical, weekly per project)..."
+AUDIT_CACHE_DIR="$HOME/.claude/.audit-cache"
+mkdir -p "$AUDIT_CACHE_DIR"
+WEEK_SECONDS=$((7 * 86400))
+
+NETWORK_OK=0
+if [ "${SECURITY_SCAN_SKIP_AUDIT:-0}" = "1" ]; then
+  # 測試鉤子(2026-07-31):讓 gate-tests.py 能在 hermetic fixture(假 HOME)內
+  # 完整跑過 scanner,不觸發真實網路 audit phase。正常執行不受影響。
+  info "SECURITY_SCAN_SKIP_AUDIT=1 — skipping audit phase (test hook)"
+elif curl -sf -o /dev/null -m 3 https://registry.npmjs.org/ 2>/dev/null; then
+  NETWORK_OK=1
+else
+  info "Network unreachable — skipping audit phase"
+fi
+
+# 可移植 timeout(2026-07-31 codex review ×2: 素 macOS 無 GNU timeout;
+# 都沒有時用 perl alarm 強制上限,不讓背景 audit 無限掛住)。
+_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$secs" "$@"
+  else perl -e 'alarm shift; exec @ARGV' "$secs" "$@" 2>/dev/null; fi
+}
+
+audit_project() {
+  [ "$NETWORK_OK" -eq 1 ] || return 0
+  local project_dir="$1"
+  local tool="$2"
+  local cache_key
+  # 2026-08-07(Phase 4 #20)：key 要綁 tool 與 lockfile 內容雜湊。舊版只用專案
+  # 路徑，於是 (a) audit 完隔一秒改 lockfile 也要等七天才重掃、(b) 同一目錄下的
+  # npm 與 pnpm 互相蓋掉對方的快取（先跑的那個讓後跑的整整七天不掃）。
+  local lock_sig=""
+  case "$tool" in
+    npm)  [ -f "$project_dir/package-lock.json" ] && lock_sig=$(shasum -a 256 "$project_dir/package-lock.json" 2>/dev/null | cut -c1-16) ;;
+    pnpm) [ -f "$project_dir/pnpm-lock.yaml" ] && lock_sig=$(shasum -a 256 "$project_dir/pnpm-lock.yaml" 2>/dev/null | cut -c1-16) ;;
+  esac
+  cache_key=$(printf '%s|%s|%s' "$project_dir" "$tool" "$lock_sig" | shasum -a 256 | cut -c1-16)
+  local cache_file="$AUDIT_CACHE_DIR/$cache_key"
+
+  if [ -f "$cache_file" ]; then
+    local last age
+    last=$(cat "$cache_file" 2>/dev/null || echo 0)
+    # 2026-08-05:快取檔內容進算術前先驗純十進位(bash 會對 $(( )) 內的字串
+    # 遞迴求值,a[$(cmd)] 之類內容會執行指令)。非數字歸零＝視為過期,重新 audit。
+    # 同 hook：前導零會被當八進位而報錯（codex 第二輪實測），用 10# 強制十進位
+    case "$last" in
+      ''|*[!0-9]*) last=0 ;;
+      ?????????????*) last=0 ;;
+      *) last=$((10#$last)) ;;
+    esac
+    age=$(( $(date +%s) - last ))
+    [ "$age" -lt "$WEEK_SECONDS" ] && return 0
+  fi
+
+  local output high critical total
+  case "$tool" in
+    npm)  output=$(cd "$project_dir" && _timeout 30 npm audit --audit-level=high --json 2>/dev/null) ;;
+    pnpm) output=$(cd "$project_dir" && _timeout 30 pnpm audit --audit-level high --json 2>/dev/null) ;;
+  esac
+
+  # jq -e 驗證 metadata 結構存在才視為成功(2026-07-31 codex review ×2:
+  # npm 的錯誤 JSON 會被 // 0 預設成「clean」還寫七天 cache)。
+  if [ -n "$output" ] && command -v jq >/dev/null 2>&1 \
+     && echo "$output" | jq -e '.metadata.vulnerabilities | type == "object"' >/dev/null 2>&1; then
+    high=$(echo "$output" | jq -r '.metadata.vulnerabilities.high // 0' 2>/dev/null)
+    critical=$(echo "$output" | jq -r '.metadata.vulnerabilities.critical // 0' 2>/dev/null)
+    # 同上:jq 取出的值可能不是數字(惡意 registry 回應/畸形 audit JSON),
+    # 進算術前先驗;非數字視為 0(不誤報,仍會被下一輪重掃)。
+    # 2026-08-06(codex 第二輪)：畸形數值不可靜默當 0——舊版把 "high":"bogus"
+    # 歸零後照樣記為 clean 並寫七天快取，等於用一次壞回應換來七天不掃。
+    # 改成：無法解析就告警且**不寫快取**，下一輪會重試。
+    _audit_bad=0
+    case "$high" in ''|*[!0-9]*) high=0; _audit_bad=1 ;; *) high=$((10#$high)) ;; esac
+    case "$critical" in ''|*[!0-9]*) critical=0; _audit_bad=1 ;; *) critical=$((10#$critical)) ;; esac
+    if [ "$_audit_bad" = "1" ]; then
+      alert "$tool audit: $project_dir → 回應中的漏洞數非數值，無法判定（未寫入快取，下次重試）"
+      return 0
+    fi
+    total=$(( high + critical ))
+    if [ "$total" -gt 0 ]; then
+      alert "$tool audit: $project_dir → $critical critical, $high high (run '$tool audit' for details)"
+    else
+      info "$tool audit clean: $project_dir"
+    fi
+    # cache 只在 audit 真的有輸出時寫(2026-07-31:失敗的 audit 不再吃掉
+    # 七天窗口;NETWORK_OK 閘門已擋住離線時的重試風暴)。
+    date +%s > "$cache_file"
+  fi
+}
+
+find "$SCAN_ROOT" -maxdepth 5 -name "package-lock.json" -not -path "*/node_modules/*" -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
+  audit_project "$(dirname "$lock")" "npm"
+done
+if command -v pnpm >/dev/null 2>&1; then
+  find "$SCAN_ROOT" -maxdepth 5 -name "pnpm-lock.yaml" -not -path "*/node_modules/*" -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
+    audit_project "$(dirname "$lock")" "pnpm"
+  done
+fi
+
+# 7. ~/.ssh/authorized_keys entry count (info only)
+if [ -f "$HOME/.ssh/authorized_keys" ]; then
+  COUNT=$(grep -cv '^[[:space:]]*$\|^#' "$HOME/.ssh/authorized_keys" 2>/dev/null)
+  info "~/.ssh/authorized_keys has $COUNT entries"
+fi
+
+# 8. Recently touched dotfiles under AI tool dirs (last 24h)
+info "Recently modified AI tool files (last 24h):"
+find "$HOME/.claude" "$HOME/.codex" "$HOME/.vscode" "$HOME/.vscode-insiders" -maxdepth 3 -type f -mtime -1 \( -name "*.json" -o -name "*.toml" -o -name "*.sh" -o -name "*.js" \) 2>/dev/null | head -20 >> "$LOG"
+
+# Summary
+ALERT_COUNT=$(wc -l < "$ALERTS" | tr -d ' ')
+{
+  echo "=== Scan finished: $(date '+%Y-%m-%d %H:%M:%S') ==="
+  echo "Alerts: $ALERT_COUNT"
+} >> "$LOG"
+
+# ---- 收尾：原子發布 + 完成時間戳（必須是檔案的最後一段）------------------
+# 2026-08-07(Phase 4 round D)：本段原本被插在 pnpm audit 迴圈之後，但那裡不是
+# 檔尾——後面還有 authorized_keys 統計、最近異動檔清單、Alerts 摘要三段，
+# 於是 (a) 那三段寫進已被搬走的 .partial 再被 trap 刪掉，log 內容退步且每次
+# 執行都往不存在的路徑寫、stderr 固定報錯；(b) 舊的無條件 `date +%s >
+# TIMESTAMP_FILE` 還留在檔尾，把上面剛加的降級閘門整個抵銷掉——告警說「本輪
+# 不寫完成時間戳」，實際還是寫了。教訓見 lessons 同日條目。
+mv -f "$LOG" "$LOG_FINAL" 2>/dev/null
+mv -f "$ALERTS" "$ALERTS_FINAL" 2>/dev/null
+
+# 只有真的完成才寫完成時間戳。降級（必要工具缺席等）時不寫，讓下一個 session
+# 重試——否則一次壞掉的執行就換來 24 小時的「假成功」靜默期。
+if [ "$SCAN_DEGRADED" -eq 0 ]; then
+  date +%s > "$TIMESTAMP_FILE"
+else
+  info "本輪降級，未寫完成時間戳（下次 session 會重試）"
+fi
+# last-start 用完即刪：它的用途只是「本輪正在跑」，留著會讓 hook 把
+# 「上次 crash」誤當成「剛跑過」而抑制重試。
+rm -f "$START_TIMESTAMP_FILE" 2>/dev/null
+exit 0
