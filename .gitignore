@@ -1,3 +1,37 @@
+# 白名單制：只追蹤公開發行的檔案類別。
+/*
+!/.gitignore
+!/CLAUDE.md
+!/LICENSE
+!/README.md
+
+!/agents
+/agents/*
+!/agents/*.md
+
+!/reference
+/reference/*
+!/reference/*.md
+
+!/rules
+/rules/*
+!/rules/*.md
+
+!/tests
+/tests/*
+!/tests/*.py
+
+!/compact-pin.sh
+!/read-gate.sh
+!/safety-gate.sh
+!/security-scan-hook.sh
+!/security-scan.sh
+!/setup.sh
+!/skills-integrity-check.sh
+!/verify-gate.sh
+
+# 放在白名單之後，避免意外追蹤備份或本機工具資料。
 *.bak-*
 .DS_Store
 __pycache__/
+.gstack/

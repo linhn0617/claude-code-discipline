@@ -17,14 +17,17 @@ rules/
   security.md             prompt injection 與 exfil 防護、三層防線分工（含誠實條款）
   global-contract.md      工程契約：供應鏈審查、最小改動、寫碼前的順位梯子
 agents/
-  Explore.md              唯讀搜尋 agent（pin haiku、tools 白名單硬隔離）
-  bulk-reader.md          大量讀檔消化 agent（pin haiku + low effort、硬隔離）
-  verifier.md             fresh-context 驗收 agent（pin opus + high effort、不能改檔）
+  Explore.md              唯讀搜尋 agent（pin haiku、tools 白名單、omitClaudeMd、100 turns）
+  bulk-reader.md          大量讀檔消化 agent（pin haiku + low effort、工具白名單、omitClaudeMd、100 turns）
+  verifier.md             fresh-context 驗收 agent（pin opus + high effort、150 turns、驗證測試是否放寬）
 reference/
-  delegation-templates.md 七種派工 prompt 模板（含三鏡頭對抗裁決、多方案生成）
+  delegation-templates.md 八種派工 prompt 模板（含對抗裁決、多方案與 code review）
 safety-gate.sh            PreToolUse hook：擋 rm -rf / git reset --hard / 改 .env 等
 verify-gate.sh            Stop hook：改了碼沒驗證就想收工 → 擋一次
-read-gate.sh / compact-pin.sh / security-scan*.sh / skills-integrity-check.sh
+read-gate.sh              PreToolUse hook：攔 Read 與 Bash 常見命令整讀大檔
+compact-pin.sh            壓縮後提醒回查狀態與保留使用者限制
+security-scan*.sh         本機供應鏈掃描與上次完成結果提示
+skills-integrity-check.sh 開場提醒已歸檔 skill 疑似被重建
 setup.sh                  把 hooks 掛進 settings.json
 tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法標註）
 ```
@@ -33,10 +36,10 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 
 1. 把內容放進 `~/.claude/`（既有設定先備份；`CLAUDE.md`、`rules/`、`agents/`、
    `reference/`、`tests/` 與根目錄 `*.sh` 對應同名位置）。
-2. 跑 `./setup.sh` 把 hooks 掛進 `~/.claude/settings.json`（它只增不刪，
-   既有 hooks 保留）。
-3. 跑 `python3 tests/gate-tests.py` 確認 hooks 行為（測試假設腳本裝在
-   `~/.claude/`，在 clone 目錄直接跑會有少數治理類案例誤報——先裝再測）。
+2. 跑 `./setup.sh` 把 hooks 掛進 `~/.claude/settings.json`（自動備份設定，既有 Read 大檔門會升級成
+   Read|Bash，其他工具的 hook 會保留）。
+3. 在 clone 根目錄跑 `python3 tests/gate-tests.py` 確認 hooks 行為。測試自建隔離的
+   HOME 與 transcript，不需要安裝，也不執行網路 audit。
 4. 開新 session 生效。
 
 ## 需要你自己改的地方（設計上就是要在地化）
@@ -53,19 +56,33 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   對精心設計的對抗性注入沒有保證。能用結構性防線（唯讀 agent、tools 白名單、
   deny 規則、hooks）就不要只靠規則。
 - **hooks 是 regex 層**：擋的是 agent 日常會意外寫出的形態，不是 sandbox。
-  測試檔裡標了兩個刻意保留的已知繞法——通過不等於安全。
+  測試末行標明已知缺口的數量與範圍。
 - **`permissions.ask` 在 auto mode 下有已知上游 bug**（2026-08-15 實測，
   詳見 `rules/security.md` §5 與 anthropics/claude-code#83766）：命中 ask
   規則的動作可能零提示直接執行。真紅線用 `deny` 或 hook，別依賴 ask。
 - 這套制度補得了執行品質（漏做、做錯、自報完成），補不了模糊需求與品味
   判斷——那兩類的處理法在 `rules/judgment.md` §6。
 
-## 維護原則（精簡版）
+## Hook 行為
 
-原版還有一層維護協議（改制度檔前備份、教訓簿 append-only、行數上限、
-歸檔紀律），本分享版不含那些個人歷史檔。最低限度建議保留三條：
-規則檔引用前驗證、發現失效就修並留痕、CLAUDE.md 永遠只做路由不塞內容
-（想加規則先想「刪掉哪條來換」——膨脹到沒人讀是這類制度的第一號退化方式）。
+- **安全門**涵蓋常見 shell 包裝、遞迴刪除、破壞性 Git／SQL、保護檔改寫與 Terraform
+  銷毀操作。Bash 分析逾 6 秒即攔截。一般 Terraform apply 依工程契約先確認。
+- **驗證門**會參考 transcript 與 Git 工作目錄中的近期變動，忽略 harness 注入的通知、
+  自動續跑與壓縮摘要，並辨認 `timeout`／`gtimeout` 包裝的測試指令。最多掃兩個
+  Git 根目錄，每處 `rev-parse` 限 2 秒、`status` 限 5 秒，技能清單查詢另限 2 秒。Stop hook 提醒一次；
+  實際測試結果與 PASS／FAIL／INCONCLUSIVE 由 verifier 查證。
+- **大檔門**攔下常見命令無分段整讀大檔與過大的 head／tail 範圍。分段 Read、篩選用
+  管線和輸出重導向仍可用，動態及間接讀取的限制見腳本說明。
+- **供應鏈掃描**檢查專案設定與 skill 內容裡常見的混淆執行特徵。掃描降級時保留可用的
+  上次完成資訊；SessionStart 印出的時間戳可用來確認結果何時取得。
+- **Skill 檢查**比對已啟用與已歸檔名稱。可用 `SKILL_INTEGRITY_WATCH` 額外監看
+  一個未留同名歸檔項目的 skill。
+
+## 維護原則
+
+修改活體 hook 前先備份，在草稿通過 `bash -n` 與隔離回歸測試後再單次替換。
+回歸測試也檢查 CLAUDE.md 至多 60 行、每個規則與參考檔至多 250 行、所有自訂 agent
+均指定模型。引用規則前核對當下行為，發現失效就修並記下查證依據。
 
 ## License
 

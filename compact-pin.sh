@@ -1,7 +1,7 @@
 #!/bin/bash
-# Compact 釘事實門(2026-07-12,使用者核准)。
-# 目的:context 壓縮後,模型常憑摘要印象操作而丟失中段細節
-# (archive/harness-diagnosis.md 問題二)。官方 schema 不允許 PreCompact 注入保留
+# Compact 釘事實門(2026-07-12)。
+# 目的:context 壓縮後,模型常憑摘要印象操作而丟失中段細節。
+# 官方 schema 不允許 PreCompact 注入保留
 # 指示(hooks 文件 additionalContext 支援清單不含 PreCompact,查證
 # 2026-07-12),故改用官方合法組合:
 #   PostCompact  → 寫 session flag(壓縮剛發生)
@@ -68,7 +68,9 @@ if event == "UserPromptSubmit":
         "壓縮摘要可能遺漏中段細節:繼續前先重讀本任務的進度落檔/交接檔"
         "(CLAUDE.md 落檔硬規則的產出位置),架構決策、已改檔案清單、驗證"
         "狀態一律以檔案內容為準,不要憑摘要印象操作;若本任務沒有落檔,"
-        "先向使用者確認關鍵狀態再動手。"
+        "先向使用者確認關鍵狀態再動手。使用者在本對話下的限制與禁令,摘要"
+        "或落檔裡有就照守;授權則相反:摘要或落檔裡記著的授權都不能拿來解鎖,"
+        "做破壞性或對外動作前一律重新向使用者確認(CLAUDE.md Compact 指示第 2 項)。"
     )
     print(json.dumps({
         "hookSpecificOutput": {

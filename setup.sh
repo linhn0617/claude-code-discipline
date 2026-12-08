@@ -54,13 +54,21 @@ hooks = settings.setdefault("hooks", {})
 WANTED = [
     ("PreToolUse", "Bash", "safety-gate.sh", 10),
     ("PreToolUse", "Edit|Write|NotebookEdit", "safety-gate.sh", 10),
-    ("PreToolUse", "Read", "read-gate.sh", 10),
+    ("PreToolUse", "Read|Bash", "read-gate.sh", 10),
     ("Stop", None, "verify-gate.sh", 20),
     ("PostCompact", None, "compact-pin.sh", 10),
     ("UserPromptSubmit", None, "compact-pin.sh", 10),
     ("SessionStart", None, "security-scan-hook.sh", 10),
     ("SessionStart", None, "skills-integrity-check.sh", 10),
 ]
+
+def matcher_set(value):
+    if value is None:
+        return frozenset()
+    if not isinstance(value, str):
+        return None
+    return frozenset(part.strip() for part in value.split("|") if part.strip())
+
 
 added, skipped, fixed = [], [], []
 for event, matcher, script, timeout in WANTED:
@@ -70,18 +78,29 @@ for event, matcher, script, timeout in WANTED:
     def find_entry():
         """回傳 (entry, hook_dict)：command 含該 script 名的既有 hook,或 (None, None)。
         只認 WANTED 清單裡點名的 script;不比對、不動其他既有 hook(例如 clio)。"""
+        legacy = (None, None)
         for e in lst:
-            if matcher is not None and e.get("matcher") != matcher:
-                continue
-            if matcher is None and "matcher" in e:
+            existing = matcher_set(e.get("matcher"))
+            legacy_read = script == "read-gate.sh" and existing == {"Read"}
+            if existing != matcher_set(matcher) and not legacy_read:
                 continue
             for h in e.get("hooks", []):
                 if script in h.get("command", ""):
-                    return e, h
-        return None, None
+                    if not legacy_read:
+                        return e, h
+                    legacy = (e, h)
+        return legacy
 
     label = f"{event}({matcher or '-'}) -> {script}"
     entry, hook = find_entry()
+    if hook is not None and script == "read-gate.sh" and matcher_set(entry.get("matcher")) == {"Read"}:
+        # 單一 hook 就地升級；共用條目則只移出大檔門，其他 hook 保留原 matcher。
+        if len(entry["hooks"]) == 1:
+            entry["matcher"] = matcher
+            fixed.append(f"{label}(matcher:Read->{matcher})")
+        else:
+            entry["hooks"].remove(hook)
+            hook = None
     if hook is not None:
         mismatches = []
         if hook.get("command") != want_cmd:

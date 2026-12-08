@@ -91,8 +91,35 @@ acquire_lock() {
   return 1
 }
 
+# 2026-10-20(codex 全面 review)：鎖路徑若是 symlink，下面的 -d／cat pid／rm pid 都會跟隨它，
+# 攻擊者可讓掃描永遠拿不到鎖、或刪掉目標目錄裡的 pid。取鎖前先移除（本腳本擁有這個路徑）。
+# commit 前 code-review：移除後若取鎖失敗（別的 process 剛好搶到），跡證會靜默消失（違反上方
+# round D 原則）——留一個標記檔（每次 append 一行），由下一個拿到鎖的掃描報出。
+# 收尾只在「行數與取鎖時讀到的相同」才刪：持鎖期間別的 process 才 append 的那行要留給下一輪
+# （verifier 實測：無條件刪會把併發寫入的那份吃掉）。標記檔不是一般檔（FIFO、目錄…）時
+# 不讀不寫——寫 FIFO 會卡死——只告警；是 symlink 則移除並告警。
+LOCK_MARK="$HOME/.claude/.security-scan-lock-symlink-seen"
+_mark_writable() { [ ! -e "$LOCK_MARK" ] && [ ! -L "$LOCK_MARK" ] || { [ -f "$LOCK_MARK" ] && [ ! -L "$LOCK_MARK" ]; }; }
+if [ -L "$LOCK_DIR" ]; then
+  rm -f "$LOCK_DIR" 2>/dev/null
+  _SYMLINK_FOUND="${LOCK_DIR} "   # 取鎖後的告警段會一併報出
+fi
 if ! acquire_lock; then
+  if [ -n "${_SYMLINK_FOUND:-}" ] && _mark_writable; then
+    date +%s >> "$LOCK_MARK" 2>/dev/null
+  fi
   exit 0
+fi
+_MARK_LINES=""
+_MARK_ODD=""
+if [ -L "$LOCK_MARK" ]; then
+  rm -f "$LOCK_MARK" 2>/dev/null
+  _SYMLINK_FOUND="${_SYMLINK_FOUND}${LOCK_MARK} "
+elif [ -f "$LOCK_MARK" ]; then
+  _MARK_LINES=$(wc -l < "$LOCK_MARK" 2>/dev/null | tr -d ' ')
+  case "$_SYMLINK_FOUND" in *"$LOCK_DIR"*) : ;; *) _SYMLINK_FOUND="${_SYMLINK_FOUND}${LOCK_DIR}(前一輪取鎖失敗時發現) " ;; esac
+elif [ -e "$LOCK_MARK" ]; then
+  _MARK_ODD="$LOCK_MARK"   # 目錄、FIFO 等：不讀不刪，告警段報出
 fi
 # 中止時清掉 .partial（沒發布就不算數），並釋放鎖
 trap 'rm -f "$LOG" "$ALERTS" 2>/dev/null; rm -f "$LOCK_DIR/pid" 2>/dev/null; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
@@ -133,13 +160,36 @@ done
 if [ -n "${_SYMLINK_FOUND:-}" ]; then
   alert "狀態檔曾是 symlink，已移除（可能是攻擊或誤設）：${_SYMLINK_FOUND}"
 fi
+if [ -n "$_MARK_ODD" ]; then
+  alert "掃描標記檔不是一般檔（目錄或特殊檔，未讀取、未刪除，請人工檢查）：$_MARK_ODD"
+fi
 
 # 1. Suspicious hooks / commands in Claude/Codex config files
 info "Checking AI tool config files for injection..."
 for f in "$HOME/.claude/settings.json" "$HOME/.claude/settings.local.json" "$HOME/.claude.json" "$HOME/.codex/config.toml"; do
   [ -f "$f" ] || continue
-  if grep -qE "curl[^\"]*\|[[:space:]]*(sh|bash)|wget[^\"]*\|[[:space:]]*(sh|bash)|eval[[:space:]]*\(?[[:space:]]*atob|webhook\.site/bb8ca5f6|shai.?hulud|trufflehog.*upload|\.onion|ngrok\.io|getsession\.org|git-tanstack\.com|transformers\.pyz|setup\.mjs|router_runtime\.js" "$f" 2>/dev/null; then
+  if grep -qE "base64[[:space:]]+(-d|-D|-di|--decode)([[:space:]]+([^|;&\"]|\"[^\"|,:;&]*\")*)?[[:space:]]*\|[[:space:]]*(tee[^|\"]*\|[[:space:]]*)?((sudo|env)[[:space:]]+([^[:space:]|;&\"]+[[:space:]]+)*)?(/[^[:space:]|;&\"]*/)?(ba|z|da)?sh([^[:alnum:]_]|$)|curl[^\"]*\|[[:space:]]*(sh|bash)|wget[^\"]*\|[[:space:]]*(sh|bash)|eval[[:space:]]*\(?[[:space:]]*atob|webhook\.site/bb8ca5f6|shai.?hulud|trufflehog.*upload|\.onion|ngrok\.io|getsession\.org|git-tanstack\.com|transformers\.pyz|setup\.mjs|router_runtime\.js" "$f" 2>/dev/null; then
     alert "Suspicious pattern in $f"
+  fi
+done
+
+# 1c. 檢查專案設定與 skill 腳本的混淆執行。比對 base64 解碼後交給 shell
+#     的常見管線與 eval 形態，支援常見 shell 路徑、前綴及引號。文字比對會把
+#     註解裡的範例也算作命中，且不涵蓋間接執行。回歸案例在 tests/gate-tests.py。
+#     使用者層設定由第 1 段檢查。排除 gstack 自己的測試樣本，保留其餘測試目錄。
+info "Checking project-level .claude settings and skill scripts for obfuscated exec..."
+_OBF_RE='base64[[:space:]]+(-d|-D|-di|--decode)([[:space:]]+([^|;&"]|"[^"|,:;&]*")*)?[[:space:]]*\|[[:space:]]*(tee[^|"]*\|[[:space:]]*)?((sudo|env)[[:space:]]+([^[:space:]|;&"]+[[:space:]]+)*)?(/[^[:space:]|;&"]*/)?(ba|z|da)?sh([^[:alnum:]_]|$)|eval[^#]*base64[[:space:]]+(-d|-D|-di|--decode)'
+find "$SCAN_ROOT" -maxdepth 8 -type f \( -path "*/.claude/settings*.json" -o -path "*/.claude/skills/*" -o -path "*/skills/*/scripts/*" \) -not -path "$HOME/.claude/settings*.json" -not -path "*/node_modules/*" -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "$HOME/.claude/skills/gstack/test/*" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  if grep -qE "$_OBF_RE" "$f" 2>/dev/null; then
+    alert "Obfuscated exec (base64|sh or eval base64) in: $f"
+  fi
+done
+
+# 1d. 專案層 hook 清單（info 級，只列出：哪些 repo 一開 session 就會自動跑東西；
+#     clone 後第一次在該目錄開 session 的時序本掃描擋不到——security.md §1 的結構性警告仍是主防線）
+find "$SCAN_ROOT" -maxdepth 8 -type f -path "*/.claude/settings*.json" -not -path "$HOME/.claude/*" -not -path "*/node_modules/*" -not -path "*/Library/*" -not -path "*/.Trash/*" -print0 2>/dev/null | while IFS= read -r -d '' f; do
+  if grep -qE '"(SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop)"' "$f" 2>/dev/null; then
+    info "Project-level hook present: $f"
   fi
 done
 
@@ -386,11 +436,21 @@ try:
         # 值內允許空白,只在 , } ' " 停;存入前剝除引號與首尾空白。
         integrity_re = re.compile(r"integrity:\s*['\"]?(?P<hash>[^,}'\"]+)")
         n = len(lines)
+        section = ""
+        seen_keys = set()
         i = 0
         def _indent(line):
             return len(line) - len(line.lstrip(" \t"))
 
         while i < n:
+            # 2026-10-17: pnpm-lock v9 把同一個 name@version 寫兩次——`packages:` 段帶
+            # integrity、`snapshots:` 段只有 dependencies。舊版兩段都當條目，snapshots
+            # 那筆 integrity 為空 → is_clean_mistral 必 False → 同一套件先 INFO 後 ALERT
+            # (10-16 掃描 log 第 10-13 行實例)。snapshots 段裡 packages 段已出現過的 key 跳過
+            # (不損失可判定資訊);只在 snapshots 出現的異常 key 仍納入,見下方 seen_keys。
+            _l = lines[i]
+            if _l and not _l[0].isspace() and _l.rstrip().endswith(":"):
+                section = _l.strip()[:-1]
             # v5 先試：v6 的 `/@scope/name@1.2.3:` 餵給 key_re 會以錯誤分組
             # 匹配 v5 的 `/@scope/name/1.2.3:`（name 變成 "/"、version 變成
             # 整串），於是 v5 規則永遠輪不到。較具體的規則要排前面。
@@ -398,6 +458,17 @@ try:
             if m:
                 name = m.group("name")
                 version = m.group("version")
+                # snapshots 段只跳過「packages 段已出現過」的 key；只在 snapshots 出現的
+                # 異常條目照舊納入（integrity 必空 → ALERT），竄改成只放 snapshots 的
+                # lockfile 不會因此漏掉（10-17 verifier 7-3）。
+                # snapshots 的 key 常帶 peer 後綴（`@x/y@1.2.3(zod@3.25.76)`），packages 段沒有；
+                # 比對前切掉 `(...)`，否則同一套件又會先 INFO 後 ALERT（10-17 verifier 4-1）。
+                _base_ver = version.split("(", 1)[0]
+                if section == "snapshots" and (name, _base_ver) in seen_keys:
+                    i += 1
+                    continue
+                if section != "snapshots":
+                    seen_keys.add((name, _base_ver))
                 integrity = ""
                 key_indent = _indent(lines[i])
                 j = i + 1
@@ -613,19 +684,37 @@ ALERT_COUNT=$(wc -l < "$ALERTS" | tr -d ' ')
 } >> "$LOG"
 
 # ---- 收尾：原子發布 + 完成時間戳（必須是檔案的最後一段）------------------
-# 2026-08-07(Phase 4 round D)：本段原本被插在 pnpm audit 迴圈之後，但那裡不是
-# 檔尾——後面還有 authorized_keys 統計、最近異動檔清單、Alerts 摘要三段，
-# 於是 (a) 那三段寫進已被搬走的 .partial 再被 trap 刪掉，log 內容退步且每次
-# 執行都往不存在的路徑寫、stderr 固定報錯；(b) 舊的無條件 `date +%s >
-# TIMESTAMP_FILE` 還留在檔尾，把上面剛加的降級閘門整個抵銷掉——告警說「本輪
-# 不寫完成時間戳」，實際還是寫了。教訓見 lessons 同日條目。
-mv -f "$LOG" "$LOG_FINAL" 2>/dev/null
-mv -f "$ALERTS" "$ALERTS_FINAL" 2>/dev/null
+# 等所有掃描輸出寫完才發布；降級時保留上一輪完成時間戳。
+# 2026-10-20(codex 全面 review)：發布結果要檢查。任一步失敗、或正式檔不是一般檔
+# （例如被換成目錄，mv 會把 .partial 塞進去而回 0），就標降級、不寫完成時間戳。
+# commit 前 code-review：log 發布失敗的說明原本只寫進稍後會被刪的 .partial log，使用者看不到；
+# 改寫進告警檔（下面才發布，SessionStart 會印出）。告警檔本身發布失敗時無處可報（已知缺口）。
+_pub_ok=1
+if [ -d "$LOG_FINAL" ] || [ -L "$LOG_FINAL" ]; then
+  _pub_ok=0
+  echo "[ALERT] 掃描降級：log 正式檔不是一般檔（目錄或 symlink），本輪 log 未發布，請檢查後移除：$LOG_FINAL" >> "$ALERTS"
+elif ! mv -f "$LOG" "$LOG_FINAL" 2>/dev/null; then
+  _pub_ok=0
+  echo "[ALERT] 掃描降級：log 發布失敗（mv 失敗）：$LOG_FINAL" >> "$ALERTS"
+fi
+if [ -d "$ALERTS_FINAL" ] || [ -L "$ALERTS_FINAL" ]; then
+  _pub_ok=0
+else
+  mv -f "$ALERTS" "$ALERTS_FINAL" 2>/dev/null || _pub_ok=0
+fi
+# 與上方的事前檢查不重複：它擋的是 mv 之後才冒出來的狀態（檢查與 mv 之間被換成 symlink 等競態）。
+{ [ -f "$ALERTS_FINAL" ] && [ ! -L "$ALERTS_FINAL" ]; } || _pub_ok=0
+[ "$_pub_ok" -eq 1 ] || SCAN_DEGRADED=1
 
 # 只有真的完成才寫完成時間戳。降級（必要工具缺席等）時不寫，讓下一個 session
 # 重試——否則一次壞掉的執行就換來 24 小時的「假成功」靜默期。
 if [ "$SCAN_DEGRADED" -eq 0 ]; then
   date +%s > "$TIMESTAMP_FILE"
+  # 已報出且發布成功；行數變了代表持鎖期間有新寫入，留給下一輪
+  if [ -n "$_MARK_LINES" ] && [ -f "$LOCK_MARK" ] && [ ! -L "$LOCK_MARK" ] \
+     && [ "$(wc -l < "$LOCK_MARK" 2>/dev/null | tr -d ' ')" = "$_MARK_LINES" ]; then
+    rm -f "$LOCK_MARK" 2>/dev/null
+  fi
 else
   info "本輪降級，未寫完成時間戳（下次 session 會重試）"
 fi
