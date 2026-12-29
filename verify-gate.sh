@@ -14,17 +14,58 @@
 # 修改一律先寫草稿檔跑 bash -n 與假 transcript smoke test,
 # 通過才 cp 覆蓋本檔,絕不逐步 Edit 活體檔。
 
-INPUT=$(cat)
-export VERIFY_GATE_INPUT="$INPUT"
+# 輸入走 fd3（同 read-gate；2026-12-29）：舊版經環境變數傳入，約 1MB 以上 python 起不來（126）、整支放行。
+exec 3<&0
 python3 - <<'PY'
 import json, os, re, subprocess, sys
 
+FAILOPEN = set()   # 本次「判不出來」的原因代碼；真的放行時才寫進紀錄檔
+
+
+def log_failopen(gate):
+    """2026-12-29：因故障判不出來而放行時，在本機紀錄檔留一行「epoch、hook 名、固定代碼」，
+    開場由 skills-integrity-check.sh 顯示。只留紀錄、不改判定；寫入的任何失敗都當沒發生。
+    指令、路徑、例外訊息一律不寫（可能含 secret）。新增代碼要同步 skills-integrity-check.sh 的清單。"""
+    if not FAILOPEN:
+        return
+    try:
+        import stat as _stat
+        import time as _time
+        d = os.path.expanduser("~/.local/state/claude-gates")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        p = os.path.join(d, "failopen.log")
+        # NOFOLLOW：不沿 symlink 寫到別的檔；NONBLOCK：被換成 FIFO 時不卡到 hook 逾時
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(p, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size >= 65536:
+                os.replace(p, p + ".1")
+                os.close(fd)
+                fd = -1
+                fd = os.open(p, flags, 0o600)
+            now = int(_time.time())
+            os.write(fd, "".join(f"{now}\t{gate}\t{c}\n" for c in sorted(FAILOPEN)).encode())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except Exception:
+        pass
+
+
 def allow():
+    log_failopen("verify-gate")
     sys.exit(0)
 
 try:
-    data = json.loads(os.environ.get("VERIFY_GATE_INPUT", "{}"))
+    # 讀位元組再 fsdecode、去 NUL：與舊版 bash $(cat)＋環境變數得到的字串相同（尾端換行除外，JSON 不受影響）；
+    # 用文字模式讀，遇到非 UTF-8 位元組會變成 bad_input 而放行
+    with os.fdopen(3, "rb") as f:
+        data = json.loads(os.fsdecode(f.read().replace(b"\0", b"")))
 except Exception:
+    FAILOPEN.add("bad_input")
     allow()
 
 if data.get("stop_hook_active"):
@@ -32,6 +73,7 @@ if data.get("stop_hook_active"):
 
 tp = data.get("transcript_path", "")
 if not tp or not os.path.isfile(tp):
+    FAILOPEN.add("transcript_missing")
     allow()
 
 CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".php", ".rb",
@@ -64,19 +106,22 @@ def _gov_skill_dirs():
         return _SKILL_DIRS_CACHE
     dirs = set()
     try:
-        out = subprocess.run(["git", "-C", GOV_ROOT, "ls-files", "-z", "--", "skills/"],
-                             capture_output=True, timeout=2).stdout.decode("utf-8", "replace")
+        r = subprocess.run(["git", "-C", GOV_ROOT, "ls-files", "-z", "--", "skills/"],
+                           capture_output=True, timeout=2)
+        if r.returncode != 0:   # git 出錯不丟例外，輸出是空的，看起來像「沒有」
+            FAILOPEN.add("skill_list")
+        out = r.stdout.decode("utf-8", "replace")
         for path in out.split("\0"):
             parts = path.split("/")
             if len(parts) >= 3 and parts[0] == "skills" and parts[1]:
                 dirs.add(parts[1])
     except Exception:
-        pass
+        FAILOPEN.add("skill_list")
     try:
         with open(os.path.join(GOV_ROOT, ".gitignore"), encoding="utf-8", errors="replace") as f:
             dirs.update(m.group(1) for m in (re.match(r"^!/skills/([A-Za-z0-9._-]+)/?\s*$", l) for l in f) if m)
     except (OSError, ValueError):
-        pass
+        FAILOPEN.add("skill_list")
     _SKILL_DIRS_CACHE = tuple(sorted(dirs))
     return _SKILL_DIRS_CACHE
 
@@ -85,6 +130,7 @@ def is_governance_edit(path):
     try:
         rp = os.path.realpath(path)
     except Exception:
+        FAILOPEN.add("path_error")
         return False
     if not rp.startswith(GOV_ROOT + os.sep):
         return False
@@ -176,6 +222,20 @@ def _ts(e):
         return None
 
 
+def _under_git(d):
+    """d 或任一上層有 .git：rev-parse 失敗時用來分辨「不是 repo」（正常）與「repo 壞了」。
+    git 兩者都回 128，訊息又隨語系變，所以不看訊息；只查檔案、不多開 git。
+    呼叫端先排除 cwd 已不存在：session 刪掉自己的 worktree 屬正常。"""
+    d = os.path.abspath(d)
+    while True:
+        if os.path.lexists(os.path.join(d, ".git")):
+            return True
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+
+
 def state_edit_time(since, cwd, include_gov):
     """2026-10-20(codex 全面 review)：狀態判定。工具名當代理會漏掉 Bash 寫檔，改看實際
     檔案：cwd 所在 repo 與 GOV_ROOT 裡未提交（含未追蹤）、可驗證、mtime 晚於 since 的檔，
@@ -187,9 +247,16 @@ def state_edit_time(since, cwd, include_gov):
         if not d:
             continue
         try:
-            top = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"],
-                                 capture_output=True, text=True, timeout=2).stdout.strip()
+            r = subprocess.run(["git", "-C", d, "rev-parse", "--is-inside-work-tree", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=2)
+            # 第一行是 true／false，第二行才是根目錄。沒有工作樹的有效 repo（bare＋worktree 的專案根、cwd 在 .git 裡）
+            # 會印 false 再以 128 結束，屬正常；repo 壞掉時連第一行都沒有。併在同一次呼叫，不多佔逾時預算
+            inside, _, top = r.stdout.partition("\n")
+            top = top.strip()
+            if r.returncode != 0 and inside != "false" and (d == GOV_ROOT or (os.path.isdir(d) and _under_git(d))):
+                FAILOPEN.add("git_root")
         except Exception:
+            FAILOPEN.add("git_root")
             continue
         if top and top not in roots:
             roots.append(top)
@@ -199,10 +266,14 @@ def state_edit_time(since, cwd, include_gov):
             # --no-renames：-z 格式下 R／C 記錄後面會多一段沒有狀態前綴的舊路徑，
             # 不應把舊路徑當成另一筆記錄。最多掃兩個根目錄，每個根目錄的
             # rev-parse 與 status 各限時 2 秒與 5 秒；另最多一次技能清單查詢限時 2 秒。
-            out = subprocess.run(["git", "-C", top, "status", "--porcelain", "-z",
-                                  "--untracked-files=all", "--no-renames"],
-                                 capture_output=True, text=True, timeout=5).stdout
+            r = subprocess.run(["git", "-C", top, "status", "--porcelain", "-z",
+                                "--untracked-files=all", "--no-renames"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode != 0:
+                FAILOPEN.add("git_status")
+            out = r.stdout
         except Exception:
+            FAILOPEN.add("git_status")
             continue
         for rec in out.split("\0"):
             if len(rec) < 4 or rec[:2] == "D " or rec[1] == "D":
@@ -212,7 +283,10 @@ def state_edit_time(since, cwd, include_gov):
                 continue
             try:
                 mt = os.path.getmtime(fp)
+            except (FileNotFoundError, NotADirectoryError):   # 剛被刪掉，屬正常
+                continue
             except OSError:
+                FAILOPEN.add("path_error")
                 continue
             if mt > since and (newest is None or mt > newest):
                 newest = mt
@@ -233,16 +307,23 @@ _GOV_MENTION = re.compile(r"(?<![\w.-])\.claude(?![\w.-])|" + re.escape(GOV_ROOT
 _GOV_WRITERS = ("Bash", "Edit", "Write", "NotebookEdit", "Agent", "Task")
 try:
     entries = []
+    bad_after = -1
     with open(tp, encoding="utf-8", errors="replace") as f:
         for ln in f:
             try:
                 entries.append(json.loads(ln))
             except Exception:
+                if ln.strip():
+                    bad_after = len(entries)   # 壞行前面有幾筆；下面用來判斷它是否落在本輪
                 continue
+    if not entries:
+        FAILOPEN.add("transcript_missing")
     last_user = 0
     for i, e in enumerate(entries):
         if is_real_user_msg(e):
             last_user = i
+    if bad_after > last_user:   # 只記本輪的壞行：更早的不影響這次判定，每次收工都記會灌水
+        FAILOPEN.add("transcript_bad_line")
     user_ts = _ts(entries[last_user]) if entries else None
     for e in entries[last_user:]:
         if e.get("type") != "user":
@@ -295,6 +376,7 @@ try:
                     last_verify_idx = seq
                     state_verify_ts = result_ts.get(b.get("id")) or _ts(e) or state_verify_ts
 except Exception:
+    FAILOPEN.add("transcript_error")
     allow()
 
 edits_code = last_edit_idx >= 0
@@ -305,6 +387,7 @@ if user_ts is not None:
     try:
         st = state_edit_time(user_ts, data.get("cwd") or os.getcwd(), touches_gov)
     except Exception:
+        FAILOPEN.add("state_error")
         st = None
     if st is not None:
         state_ok = state_verify_ts is not None and state_verify_ts > st
@@ -312,6 +395,8 @@ if user_ts is not None:
             edits_code, verified = True, state_ok
         else:
             verified = verified and state_ok
+elif entries:
+    FAILOPEN.add("no_timestamp")
 
 if edits_code and not verified:
     print(json.dumps({
@@ -326,3 +411,22 @@ if edits_code and not verified:
 
 allow()
 PY
+rc=$?
+# 2026-12-29：python 起不來或崩潰時裡面沒機會留紀錄，在這裡補一行（格式同 log_failopen）。
+# 用絕對路徑：python3 找不到多半就是 PATH 壞了。最後一律以原本的 rc 結束。
+case $rc in
+  0|2) ;;
+  *)
+    case $rc in 127) why=python_missing ;; 126) why=python_exec ;; *) why=crash ;; esac
+    log="$HOME/.local/state/claude-gates/failopen.log"
+    (
+      umask 077
+      /bin/mkdir -p "${log%/*}"
+      if [ ! -L "$log" ] && { [ ! -e "$log" ] || [ -f "$log" ]; }; then
+        [ "$(/usr/bin/wc -c < "$log")" -ge 65536 ] && /bin/mv -f "$log" "$log.1"
+        printf '%s\tverify-gate\t%s\n' "$(/bin/date +%s)" "$why" >> "$log"
+      fi
+    ) >/dev/null 2>&1
+    ;;
+esac
+exit $rc

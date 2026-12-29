@@ -48,7 +48,29 @@
 # 2026-12-07 疊加(實測 `RM -rf ~` 原本放行):macOS 預設檔案系統不分大小寫,指令名
 # (rm、git、find、寫入指令、直譯器、sudo 等包裝詞、sh -c)另跑一遍不分大小寫的比對(*_CI),
 # 既有檢查原文不動、先跑;參數(--hard、-f、分支名、檔名)仍分大小寫。git 子命令不折:
-# 實測 `git RESET --hard` 被 git 拒絕(不能作為內建指令處理)。檔名大小寫(cp x .ENV)不在本次範圍。
+# 實測 `git RESET --hard` 被 git 拒絕(不能作為內建指令處理)。檔名大小寫(cp x .ENV)當時未含,
+# 2026-12-29 起受保護檔名也不分大小寫(見 LOCK_FOLDED)。
+# 2026-12-21 疊加(repo review M1/M2):刪除或還原受保護檔(rm/unlink/shred/trash、git checkout/
+# restore/rm/mv/stash 帶路徑、find -name .env -delete、直譯器 os.remove 等)與清庫清表
+# (Mongo drop/dropDatabase、Laravel migrate:fresh/reset/refresh/rollback 與 db:wipe、Rails/Django/
+# Prisma/TypeORM/Sequelize/Knex/Doctrine/Supabase 的對應指令、DROP SCHEMA、dropdb、Redis FLUSH*)。
+# 既有判定原文不動,細節與刻意不擋的形態見各段註解。
+# 2026-12-21 第三批疊加(code review 第三輪;只修 agent 會自然寫出的 3 條,其餘記為 KNOWN_GAP
+# ——regex 路線擋不完,真正邊界在工具層):(A) 段首 shell 關鍵字(then/do/else/elif/if/while/
+# until/!/time)剝掉後的段另跑一遍全部逐段檢查;(B) 直譯器從 heredoc/here-string 讀程式
+# (python3 - <<'EOF'、node <<'EOF'、python3 <<< "…")時內文跑 -c 版同一組寫入/刪除判定;
+# (C) Laravel Schema::table(..) 參數列(Blueprint 閉包)裡的 ->drop()/->dropIfExists()。
+# 已知效能界線:病態長輸入(十萬行反斜線續行、同一行數千個 heredoc、
+# 大量未閉合的 Schema::table(——每個往後掃 4000 字)分析會變慢;超過 6 秒分析上限時是擋下
+# (fail-closed)不是放行。
+# 2026-12-21 第四批(第三輪 code review 找到 A 的誤擋;只修這條、其餘記 KNOWN_GAP):
+# A 的剝關鍵字額外段改成只從「去掉寫檔 heredoc 內文」的文字產生(cat > x.sh <<'EOF' 內文的
+# then rm -rf dist 不再擋;bash <<'EOF' 這類交給 shell 執行的內文照舊)。
+# 第四批修正:上一句只在整條指令「去掉寫檔 heredoc 內文後」沒有任何 shell 執行訊號時成立;
+# 有訊號(bash/sh/source/eval/exec 字樣、>( <(、指令位置的 . ./ 或非讀檔工具的路徑)就整條回到
+# 第三批的行為,寫檔 heredoc 內文照樣產生剝關鍵字的額外段(cat > x.sh <<'EOF' … EOF && bash x.sh 仍擋)。
+# 執行訊號是列舉，不保證完整；認不出的執行方式只有部分記為 KNOWN_GAP（見 tests/gate-tests.py），未列者同樣放行。
+# 用 Write 工具寫檔再執行時，safety-gate 本來就看不到先前寫入的腳本內容。
 # 維護紀律:本檔是活體 hook,語法錯誤會影響所有掛載的工具。
 # 修改一律先寫草稿檔跑 bash -n 與 smoke test,通過才 cp 覆蓋本檔。
 
@@ -57,7 +79,10 @@ python3 - <<'PY'
 import json, os, re, shlex, signal, sys
 
 try:
-    data = json.load(os.fdopen(3, "r"))
+    # surrogateescape、去 NUL（2026-12-29）：舊版遇到一個解不開的位元組或原始 NUL 就丟例外而整支放行。
+    # 編碼仍照 locale（不用 verify-gate 的 fsdecode）：解得開的輸入，判定才會與舊版完全相同
+    with os.fdopen(3, "r", errors="surrogateescape") as f:
+        data = json.loads(f.read().replace("\0", ""))
 except Exception:
     sys.exit(0)  # 讀不到/解析不了就放行,不擋正常流程
 
@@ -80,6 +105,10 @@ LOCK_BASES = {"package-lock.json", "composer.lock", "go.sum", "yarn.lock",
               "conda-lock.yml", "Manifest.toml", "Cartfile.resolved", "shard.lock",
               "rebar.lock", "renv.lock", "packages-lock.json", ".terraform.lock.hcl",
               "Gopkg.lock", "paket.lock", "pixi.lock", "MODULE.bazel.lock"}
+# 2026-12-29：檔名不分大小寫（macOS 預設檔案系統不分，.ENV 就是 .env）。用 casefold 而非 lower：
+# ſ、K、ﬂ 這類字元在 APFS 也指到同一個檔。例外：全小寫 manifest.toml 是常見的普通設定檔，不當成 Julia 的 Manifest.toml。
+# 已知誤擋（接受此取捨）：Go 範本欄位 {{ .Env.X }}；試過辨認範本，兩版都開出漏洞，見 tests。
+LOCK_FOLDED = {b.casefold() for b in LOCK_BASES}
 
 def protected_file(token):
     """token 是不是 .env*(glob 語意:.envrc/.env_backup 皆算)或 lockfile?
@@ -90,9 +119,10 @@ def protected_file(token):
     base = token.split("/")[-1]
     if base.endswith(".example"):
         return None
-    if base.startswith(".env"):
+    fold = base.casefold()
+    if fold.startswith(".env"):
         return base
-    if base in LOCK_BASES:
+    if fold in LOCK_FOLDED and base != "manifest.toml":
         return base
     return None
 
@@ -506,43 +536,191 @@ elif tool == "Bash":
     # 新分段可能把真的分隔符藏掉(echo \>| 危險指令、'a ';'b' 的引號相接),所以它只能
     # 疊加、不能取代舊分段。find 檢查是新功能,只在新分段上做(舊分段會把 \; 切開)。
     SPLIT = r"&&|\|\||[;|\n]"
-    segs_old = re.split(SPLIT, cmd)
-    SEMI, BAR = "\ue000", "\ue001"
-    cmd_n = cmd
-    if SEMI not in cmd and BAR not in cmd:
-        for _old, _new in ((" \\;", " " + SEMI), ("\t\\;", "\t" + SEMI), (" ';'", " " + SEMI),
-                           (' ";"', " " + SEMI), (">|", ">" + BAR)):
-            cmd_n = cmd_n.replace(_old, _new)
-    AMP_ANY = re.compile(r"&(?<![<>&]&)(?![>&])")
-    AMP = re.compile(r"'[^']*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"|\\.|&(?<![<>&]&)(?![>&])", re.S)
-    if AMP_ANY.search(cmd_n):
-        cmd_n = AMP.sub(lambda m: "\n" if m.group(0) == "&" else m.group(0), cmd_n)
-    if cmd_n == cmd:
-        segs_new = segs_old
-        new_set = None            # 兩份相同:每一段都算新分段
-    else:
-        segs_new = [x.replace(SEMI, "\\;").replace(BAR, "|") for x in re.split(SPLIT, cmd_n)]
-        new_set = set(segs_new)
-        _old_set = set(segs_old)
-        segs_new = [x for x in segs_new if x not in _old_set]
-    segments = [(raw, new_set is None or raw in new_set)
-                for raw in segs_old + (segs_new if new_set is not None else [])]
-    # 新增的 quote tracker 把 ANSI-C 單引號內的反斜線跳脫視作一個單位。
-    # 各引號分支以開頭字元區分，內文則排除反斜線，避免同一字元有兩種讀法。
-    AMP_ANSI = re.compile(r"\$'[^'\\]*(?:\\.[^'\\]*)*'|(?<!\$)'[^']*'|"
-                          r'"[^"\\]*(?:\\.[^"\\]*)*"|\\.|&(?<![<>&]&)(?![>&])', re.S)
-    if "\\\n" in cmd or "$'" in cmd:
-        # 保留上面每一段，另外分析接行後的版本；不會因引號判斷修正而撤掉舊阻擋。
-        joined = cmd.replace("\\\n", "")
-        for source in dict.fromkeys((cmd, joined)):
-            extra = source
-            if SEMI not in source and BAR not in source:
-                for before, after in ((" \\;", " " + SEMI), ("\t\\;", "\t" + SEMI),
-                                      (" ';'", " " + SEMI), (' ";"', " " + SEMI), (">|", ">" + BAR)):
-                    extra = extra.replace(before, after)
-            extra = AMP_ANSI.sub(lambda m: "\n" if m.group(0) == "&" else m.group(0), extra)
-            segments.extend((x.replace(SEMI, "\\;").replace(BAR, "|"), True)
-                            for x in re.split(SPLIT, extra))
+    # 2026-12-21 第四批:下面的分段原樣包成函式(內容逐字相同,只多一層縮排),
+    # 讓第三批 A 能對「去掉寫檔 heredoc 內文」的文字再分一次段。對 cmd 呼叫的結果與改動前相同。
+    def _build_segments(cmd):
+        segs_old = re.split(SPLIT, cmd)
+        SEMI, BAR = "\ue000", "\ue001"
+        cmd_n = cmd
+        if SEMI not in cmd and BAR not in cmd:
+            for _old, _new in ((" \\;", " " + SEMI), ("\t\\;", "\t" + SEMI), (" ';'", " " + SEMI),
+                               (' ";"', " " + SEMI), (">|", ">" + BAR)):
+                cmd_n = cmd_n.replace(_old, _new)
+        AMP_ANY = re.compile(r"&(?<![<>&]&)(?![>&])")
+        AMP = re.compile(r"'[^']*'|\"[^\"\\]*(?:\\.[^\"\\]*)*\"|\\.|&(?<![<>&]&)(?![>&])", re.S)
+        if AMP_ANY.search(cmd_n):
+            cmd_n = AMP.sub(lambda m: "\n" if m.group(0) == "&" else m.group(0), cmd_n)
+        if cmd_n == cmd:
+            segs_new = segs_old
+            new_set = None            # 兩份相同:每一段都算新分段
+        else:
+            segs_new = [x.replace(SEMI, "\\;").replace(BAR, "|") for x in re.split(SPLIT, cmd_n)]
+            new_set = set(segs_new)
+            _old_set = set(segs_old)
+            segs_new = [x for x in segs_new if x not in _old_set]
+        segments = [(raw, new_set is None or raw in new_set)
+                    for raw in segs_old + (segs_new if new_set is not None else [])]
+        # 新增的 quote tracker 把 ANSI-C 單引號內的反斜線跳脫視作一個單位。
+        # 各引號分支以開頭字元區分，內文則排除反斜線，避免同一字元有兩種讀法。
+        AMP_ANSI = re.compile(r"\$'[^'\\]*(?:\\.[^'\\]*)*'|(?<!\$)'[^']*'|"
+                              r'"[^"\\]*(?:\\.[^"\\]*)*"|\\.|&(?<![<>&]&)(?![>&])', re.S)
+        if "\\\n" in cmd or "$'" in cmd:
+            # 保留上面每一段，另外分析接行後的版本；不會因引號判斷修正而撤掉舊阻擋。
+            joined = cmd.replace("\\\n", "")
+            for source in dict.fromkeys((cmd, joined)):
+                extra = source
+                if SEMI not in source and BAR not in source:
+                    for before, after in ((" \\;", " " + SEMI), ("\t\\;", "\t" + SEMI),
+                                          (" ';'", " " + SEMI), (' ";"', " " + SEMI), (">|", ">" + BAR)):
+                        extra = extra.replace(before, after)
+                extra = AMP_ANSI.sub(lambda m: "\n" if m.group(0) == "&" else m.group(0), extra)
+                segments.extend((x.replace(SEMI, "\\;").replace(BAR, "|"), True)
+                                for x in re.split(SPLIT, extra))
+        return segments
+    segments = _build_segments(cmd)
+    # 2026-12-21 第四批:以下 _HD2 … _hd_free 整段從第三批 A 之後搬到這裡(內容不變,
+    # 只有 _strip_file_heredocs2 多一個 join 參數),讓第三批 A 用得到。
+    # 2026-12-21 第二批(code review 第 1–3 條):下方清庫比對用的 _strip_file_heredocs 有三個漏洞。原函式與 _db_cmd
+    # 原樣保留,另算一份 _db_cmd2,下面的清庫比對兩份都跑(任一命中就擋),所以舊版擋的新版必擋。
+    # (1) heredoc 在 $( )、<( )、>( )、子 shell ( ) 或 { } 群組裡,或同一行有 >( )/<( ),內文會被
+    #     執行或轉手(mongosh --eval "$(cat <<'EOF' ... )"、cat <<'EOF' > >(redis-cli)),不略過。
+    #     唯一例外:所在的 $( ) 外層指令是 git/gh(commit 訊息、PR 內文,沿用第一批的放行)。
+    # (2) 原函式先合併反斜線續行再找終止符,帶引號 heredoc 內文行尾的 \ 會把終止符吃掉、之後整段
+    #     不查。這裡改在原始行上找終止符,只對指令行合併續行;不帶引號的 heredoc 內文行尾 \ 確實
+    #     會接行(bash 實測:foo\ 下一行的 EOF 不算終止符),照 bash 處理。
+    # (3) here-string <<< 不是 heredoc;標記後面要接分隔字元(<<E"OF" 這種部分加引號的不認、不略過,
+    #     原寫法會把 E 當終止符、一路略過到結尾)。
+    # 誠實界線:群組追蹤不解析引號。引號內的 ( 會讓判斷偏向「不略過」(多查、可能誤擋);
+    #     引號內的 ) 則可能提早關閉 $( 群組而漏查(例:"$(echo '//)'; cat <<'EOF' … EOF)")。
+    #     另外外層指令判斷把 ( 當切點,同一行前面有 $(git …) 時會誤判為 git 而略過內文
+    #     (例:psql "$(git config …)" -c "$(cat <<'EOF' DROP SCHEMA … EOF)")。兩者 2026-12-21 驗收發現,未修。
+    _HD2 = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1(?=[\s;&|<>)]|$)")
+    _GRP = re.compile(r"[$<>]\(|\(|\)|(?:(?<=[\s;&|])|^)\{(?=\s|$)|(?:(?<=[\s;])|^)\}")
+
+    def _odd_bs(s):
+        s = s[:-1] if s.endswith("\r") else s
+        return (len(s) - len(s.rstrip("\\"))) % 2 == 1
+
+    def _grp_scan(text, start, end, stack):
+        for g in _GRP.finditer(text, start, end):
+            t = g.group(0)
+            if t == "$(":
+                outer = re.split(r"[;&|(\x60{]", text[max(0, g.start() - 400):g.start()])[-1].split()
+                outer = [w for w in outer if not re.match(r"\w+=", w)]
+                name = outer[0].strip("'\"").split("/")[-1].lower() if outer else ""
+                stack.append("S+" if name in ("git", "gh") else "S")
+            elif t in ("<(", ">(", "("):
+                stack.append("S" if t != "(" else "P")
+            elif t == "{":
+                stack.append("B")
+            else:
+                want = ("B",) if t == "}" else ("S", "S+", "P")
+                for k in range(len(stack) - 1, -1, -1):
+                    if stack[k] in want:
+                        del stack[k:]
+                        break
+
+    def _strip_file_heredocs2(text, join=True):
+        lines = text.split("\n")
+        kept, stack, i = [], [], 0
+        while i < len(lines):
+            a = i
+            logical = lines[i]
+            i += 1
+            while _odd_bs(logical) and i < len(lines):
+                logical = logical.rstrip("\r")[:-1] + " " + lines[i]
+                i += 1
+            kept.extend(lines[a:i])
+            pos, bodies = 0, []
+            for m in _HD2.finditer(logical):
+                _grp_scan(logical, pos, m.start(), stack)
+                pos = m.start()
+                head = re.split(r"[;&|(]", logical[:m.start()])[-1]
+                rest = logical[m.end():]
+                strip = (bool(re.match(r"\s*(?:\S*/)?(?:cat|tee)\b", head)) and "|" not in rest
+                         and not re.search(r"[<>]\(", rest) and all(e == "S+" for e in stack))
+                bodies.append((m.group(2), bool(m.group(1)), strip))
+            _grp_scan(logical, pos, len(logical), stack)
+            for tag, quoted, strip in bodies:
+                b, cont = i, False
+                while i < len(lines) and (cont or lines[i].strip() != tag):
+                    cont = (not quoted) and _odd_bs(lines[i])
+                    i += 1
+                if not strip:
+                    kept.extend(lines[b:i])
+                if i < len(lines):
+                    kept.append(lines[i])      # 終止符行
+                    i += 1
+        out = "\n".join(kept)
+        # 第四批:join=False 時不接續行、保留原始行(給第三批 A 重新分段用);預設行為不變
+        return out.replace("\\\r\n", " ").replace("\\\n", " ") if join else out
+    # _hd_free:略過「寫檔 heredoc 內文」後的指令文字(續行已接起)。清庫比對的第二份(_db_cmd2)、
+    # 下面的 xargs 與段首直譯器檢查都用它——寫進檔案的測試腳本、文件內文不算執行(
+    # 實測:不用它時,寫 probe 腳本的 cat > x.py <<EOF 因內文提到 xargs rm 被誤擋)。
+    # 第四批:先算一次不接續行的版本 _hd_raw(第三批 A 也用,免得 1MB heredoc 掃兩遍),
+    # _hd_free 再對它接續行——與原寫法等價(_strip_file_heredocs2(cmd) 就是對同一份文字做同樣兩個 replace;
+    # 沒有 << 時 _hd_raw 是 cmd,同原本的 else 分支)。
+    _hd_raw = _strip_file_heredocs2(cmd, join=False) if "<<" in cmd else cmd
+    _hd_free = _hd_raw.replace("\\\r\n", " ").replace("\\\n", " ")
+    # 2026-12-21 第三批 A(code review 第三輪,只修 agent 會自然寫出的 3 條):段首的 shell
+    # 關鍵字(if x; then rm .env; fi、for …; do git restore package-lock.json; done、! rm .env、
+    # else rm composer.lock)讓下面所有段首錨定的檢查(rm -rf、寫入指令、git reset/clean、刪除受保護檔、
+    # git checkout/restore)都命不中。原有各段原樣保留;段首是關鍵字的,另把剝掉關鍵字(可重複,
+    # 夾雜 ( { 也剝)的版本**追加**成一段,沿用原段的 in_new——只會多擋、不會少擋。
+    # 關鍵字分大小寫(bash 的 THEN 不是關鍵字);time 連同它的旗標一起剝(time -p)。
+    # 不涵蓋:$( ) 與反引號內的指令(echo $(rm .env)),見 tests 的 KNOWN_GAP。
+    SH_KW = re.compile(r"(?:then|do|else|elif|if|while|until|!|time(?:\s+-\S+)*)\s+")
+
+    def _kw_strip(s):
+        while True:
+            s = s.lstrip("({ \t")
+            m = SH_KW.match(s)
+            if not m:
+                return s
+            s = s[m.end():]
+    # 2026-12-21 第四批(第三輪 code review 發現的誤擋):寫檔 heredoc 的內文
+    # (cat > clean.sh <<'EOF' … if [ -d dist ]; then rm -rf dist; fi … EOF、commit 訊息)
+    # 不是被執行的指令,剝關鍵字的額外段只從「去掉寫檔 heredoc 內文」的文字產生
+    # (略過規則同 _hd_free:cat/tee 寫檔、不在非 git 的 $( ) 等群組裡;bash <<'EOF' 這類
+    # 交給 shell 執行的內文照舊產生)。原逐段檢查不受影響:內文行的判定回到第二批的樣子。
+    # 2026-12-21 第四批修正(刻意粗而不漏):寫進檔案的腳本可能在同一條指令
+    # 裡被執行(cat > x.sh <<'EOF' … EOF && bash x.sh、source x.sh、./x.sh),內文也可能經略過規則看不到的
+    # 結構交給 shell(if …; then cat <<'EOF' … fi | bash、exec 3> >(bash)、eval "$(git …)" "$(cat <<'EOF' …)")。
+    # 所以只有在「去掉寫檔 heredoc 內文後的文字」完全沒有 shell 執行訊號時,才用 _hd_raw;
+    # 有任一訊號就回到第三批的行為(用完整 cmd 產生額外段)。訊號(寧可多擋,拿不準就算):
+    # (1) 任何位置有 bash/sh/zsh/ksh/dash/source/eval/exec 這個字(可帶路徑,如 /bin/bash;x.sh 這種
+    #     檔名不算),涵蓋管線到 shell、xargs sh、sudo bash、bash -c/-s;(2) >( 或 <(;
+    # (3) 指令位置(行首、; & | ( ) { } ` ! 之後、關鍵字之後,可隔指派與 sudo/env/nohup/nice/command/
+    #     builtin/time/xargs)是 . 、./ 開頭或任何含 / 的路徑,且不是 cat/tee 等讀檔或列印工具。
+    _EXEC_WORD = re.compile(r"(?<![^\s;&|(){}<>\"'\x60=])(?:[^\s;&|(){}<>\"'\x60=]*/)?"
+                            r"(?:bash|sh|zsh|ksh|dash|source|eval|exec)(?![^\s;&|(){}<>\"'\x60])")
+    _EXEC_POS = re.compile(r"(?:^|[;&|(){}\x60!]|\b(?:then|do|else|elif|if|while|until|time)[ \t])[ \t]*"
+                           r"(?:\w+=\S*[ \t]+)*(?:(?:sudo|env|nohup|nice|command|builtin|time|xargs)"
+                           r"(?:[ \t]+-\S+)*[ \t]+)*(\.(?=[ \t]|$)|[^\s;&|(){}<>]*/[^\s;&|(){}<>]*)", re.M)
+    _READ_TOOLS = {"cat", "tee", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "wc",
+                   "ls", "echo", "printf", "diff", "cmp", "sort", "uniq", "cut", "tr", "file", "stat"}
+
+    # 執行訊號是列舉，不保證完整；認不出的執行方式只有部分記為 KNOWN_GAP（見 tests/gate-tests.py），未列者同樣放行。
+    # 用 Write 工具寫檔再執行時，safety-gate 本來就看不到先前寫入的腳本內容。
+    def _exec_signal(text):
+        if _EXEC_WORD.search(text) or re.search(r"[<>]\(", text):
+            return True
+        for _m in _EXEC_POS.finditer(text):
+            _w = _m.group(1).strip("'\"")
+            if _w == "." or _w.split("/")[-1] not in _READ_TOOLS:
+                return True
+        return False
+    _kw_src = _hd_raw if _hd_raw == cmd or not _exec_signal(_hd_raw) else cmd
+    _kw_segs = segments if _kw_src == cmd else _build_segments(_kw_src)
+    _kw_extra = []
+    for _raw, in_new in _kw_segs:
+        if not SH_KW.search(_raw):
+            continue
+        _s0 = re.sub(r"(?:^|\s)#.*$", "", _raw).strip().lstrip("({ \t")
+        _s1 = _kw_strip(_s0)
+        if _s1 != _s0 and _s1:
+            _kw_extra.append((_s1, in_new))
+    segments.extend(_kw_extra)
     for _raw, in_new in segments:
         seg = re.sub(r"(?:^|\s)#.*$", "", _raw).strip()  # 剝掉註解,防 `# /tmp` 騙白名單
         # 剝掉子 shell/brace group 外殼:( rm -rf x ) 與 { rm -rf x ; } 的段首
@@ -626,6 +804,165 @@ elif tool == "Bash":
                     hit = protected_file(tok)
                     if hit:
                         block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
+    # 2026-12-21 疊加(repo review M1:rm/unlink 刪 lockfile 或 .env、git checkout 還原 lockfile
+    # 都放行,效果相同的 git restore 卻擋)。上面的逐段迴圈原文不動;這裡對同一份 segments
+    # 另跑一遍,只會多擋、不會少擋。指令名不分大小寫(沿用 WRAP_CI/GIT_HEAD_CI),參數照舊。
+    # 涵蓋:
+    #   (a) 刪除類 rm/unlink/shred/srm/trash/trash-put/rmtrash/gio trash|remove:任一參數是
+    #       受保護檔就擋;參數在 /tmp、$TMPDIR 或 scratchpad 底下的不算(同 rm -rf 的 tmp_ok)。
+    #   (b) git(含 -C 等全域旗標)checkout/checkout-index/restore/mv 的任一參數、rm 不帶
+    #       --cached 的任一參數、stash push(或 stash 直接接旗標/--)的 pathspec 是受保護檔就擋。
+    #       git rm --cached 只取消追蹤、不動工作區的檔案,放行。stash 的 -m 值是訊息,不查。
+    #   (c) find 的 -delete 或 -exec/-ok 帶 rm/unlink/shred,且運算式裡出現受保護檔名
+    #       (find . -name .env -delete);起點全在 tmp 才放行。glob 樣式(-name '*.lock')看不出。
+    # 不處理:checkout -f、checkout -- .、restore . 這類整個工作區的還原。
+    DEL_HEAD = re.compile(r"^" + WRAP_CI + r"(?:\S*/)?(?i:rm|unlink|shred|srm|trash(?:-put)?|"
+                          r"rmtrash|gio\s+(?:trash|remove))\s")
+    GIT_PATH_CMD = re.compile(GIT_HEAD_CI + r"(checkout-index|checkout|restore|rm|mv|stash)(?=\s|$)")
+    DEL_KEY = re.compile(r"rm|unlink|shred|trash|gio|git|find", re.I)
+
+    def _words(s):
+        # shlex 只做分詞、不展開不執行;引號不成對時退回空白切分(protected_file 會剝引號)。
+        try:
+            return shlex.split(s)
+        except ValueError:
+            return s.split()
+
+    # 2026-12-21 第二批(code review 第 5、6 條):一段文字裡有沒有刪除指令——不限開頭,
+    # 也看 sh -c '...' 字串內層,路徑前綴(/usr/bin/trash)也算。只給 find -exec 與 xargs 判定用。
+    DEL_WORD = re.compile(r"(?i)(?:^|[\s;&|('\"/])(?:rm|unlink|shred|srm|trash(?:-put)?|rmtrash|"
+                          r"gio\s+(?:trash|remove))(?=[\s;&|)'\"]|$)")
+
+    def _prot_arg(words, skip_tmp):
+        for w in words:
+            if w.startswith("-"):
+                continue
+            hit = protected_file(w)
+            if hit and not (skip_tmp and tmp_ok(w)):
+                return hit
+        return None
+
+    for _raw, in_new in segments:
+        seg = re.sub(r"(?:^|\s)#.*$", "", _raw).strip()
+        seg = seg.lstrip("({ \t").rstrip(")} \t")
+        if not seg or not DEL_KEY.search(seg):
+            continue
+        md = DEL_HEAD.search(seg)
+        if md:
+            hit = _prot_arg(_words(seg[md.end():]), True)
+            if hit:
+                block(f"刪除受保護檔案({hit}):{seg[:80]}")
+        mg = GIT_PATH_CMD.search(seg)
+        if mg:
+            sub = mg.group(1)
+            words = _words(seg[mg.end():])
+            if sub == "rm" and "--cached" in words:
+                words = []
+            elif sub == "stash":
+                if words and words[0] == "push":
+                    words = words[1:]
+                elif not words or not words[0].startswith("-"):
+                    words = []        # stash pop/apply/show/save(save 的位置參數是訊息)
+                kept, skip = [], False
+                for w in words:
+                    if skip:
+                        skip = False
+                    elif w in ("-m", "--message"):
+                        skip = True
+                    elif not w.startswith("--message="):
+                        kept.append(w)
+                words = kept
+            hit = _prot_arg(words, False)
+            if hit:
+                block(f"git {sub} 改寫或還原受保護檔案({hit}):{seg[:80]}")
+        if in_new and FIND_HEAD_CI.search(seg):
+            words = _words(seg)
+            idx = next((i for i, w in enumerate(words)
+                        if w.split("/")[-1].lower() in ("find", "gfind")), None)
+            if idx is not None:
+                rest = words[idx + 1:]
+                n = 0
+                while n < len(rest) and not rest[n].startswith("-") and rest[n] not in ("(", "!", "\\("):
+                    n += 1
+                starts, expr = rest[:n], rest[n:]
+                deletes = "-delete" in expr
+                for k, w in enumerate(expr):
+                    if w in ("-exec", "-execdir", "-ok", "-okdir"):
+                        for x in expr[k + 1:]:
+                            if x in (";", "+", "\\;"):
+                                break
+                            if x.split("/")[-1].lower() in ("rm", "unlink", "shred"):
+                                deletes = True
+                        # 2026-12-21 第二批(第 5 條):其餘刪除指令(trash、srm、gio trash|remove)
+                        # 與 sh -c 'rm "$1"' 內層。只放寬判定(多擋),上面的判定原樣保留。
+                        _span = []
+                        for x in expr[k + 1:]:
+                            if x in (";", "+", "\\;"):
+                                break
+                            _span.append(x)
+                        if DEL_WORD.search(" ".join(_span)):
+                            deletes = True
+                in_tmp = bool(starts) and all(tmp_ok(s) for s in starts)
+                if deletes and not in_tmp:
+                    hit = next((protected_file(w) for w in expr
+                                if not w.startswith("-") and protected_file(w)), None)
+                    if hit:
+                        block(f"find 刪除受保護檔案({hit}):{seg[:80]}")
+    # 2026-12-21 第二批(code review 第 6 條):管線把受保護檔名餵給 xargs 刪除
+    # (find . -name .env -print0 | xargs -0 rm、ls package-lock.json | xargs rm -f)。
+    # 判定:同一條管線裡 xargs 之後有刪除指令(DEL_WORD,含 sh -c 內層),且它**之前任一段**
+    # 是 find/ls/echo/printf、參數或 -name 運算式點名受保護檔(中間夾 grep 過濾也算)。
+    # find 起點全在 tmp、ls/echo 的路徑在 tmp 照 rm 的豁免放行。檔名來自變數或清單檔
+    # (cat list.txt | xargs rm)、萬用字元看不出,見 tests 的 KNOWN_GAP。
+    _PIPE_WRAP = {"sudo", "env", "nice", "nohup", "command", "time", "doas", "stdbuf",
+                  "timeout", "gtimeout", "exec"}
+    if "xargs" in _hd_free.lower():
+        for _pl in re.split(r"&&|\|\||;|\n|(?<![<>&])&(?![>&])", _hd_free):
+            # 依序走過管線各段,記住「前面已有段落點名受保護檔」;每段只解析一次(線性時間)。
+            _fed = None
+            for _stage in _pl.split("|"):
+                _pw = _words(_stage.strip().lstrip("({ \t"))
+                _xi = next((i for i, w in enumerate(_pw) if w.split("/")[-1].lower() == "xargs"), None)
+                if _fed and _xi is not None and DEL_WORD.search(" ".join(_pw[_xi + 1:])):
+                    block(f"管線餵 xargs 刪除受保護檔案({_fed}):{_pl.strip()[:80]}")
+                if _fed:
+                    continue
+                _pi = 0
+                while _pi < len(_pw) and (_pw[_pi].split("/")[-1].lower() in _PIPE_WRAP
+                                          or re.match(r"\w+=|-|\d+(?:\.\d+)?[smhd]?$", _pw[_pi])):
+                    _pi += 1
+                if _pi >= len(_pw):
+                    continue
+                _name = _pw[_pi].split("/")[-1].lower()
+                _args = _pw[_pi + 1:]
+                if _name in ("find", "gfind"):
+                    _n = 0
+                    while _n < len(_args) and not _args[_n].startswith("-") and _args[_n] not in ("(", "!"):
+                        _n += 1
+                    if not (_n and all(tmp_ok(x) for x in _args[:_n])):
+                        _fed = _prot_arg(_args[_n:], False)
+                elif _name in ("ls", "echo", "printf"):
+                    _fed = _prot_arg(_args, True)
+    # 2026-12-21 第二批(code review 第 4 條):直譯器一行流不在整條指令開頭也要查
+    # (cd app && python3 -c "import os; os.remove('.env')")。任一段(同一份 segments)以直譯器
+    # 開頭,就對整條指令跑下面同一組寫入/刪除判定(寫入沿用 interp_protected_hit、刪除沿用 DELETE_FUNC);
+    # 原本「整條指令開頭」的判定原樣保留。段與字面值都取自 _hd_free(寫檔 heredoc 內文不算)。
+    _interp_seg = False
+    if re.search(r"(?i)python|perl|ruby|node|deno", _hd_free):
+        for _raw in re.split(SPLIT, _hd_free):
+            _s = re.sub(r"(?:^|\s)#.*$", "", _raw).strip().lstrip("({ \t")
+            if _s and (INTERP.search(_s) or INTERP_CI.search(_s)):
+                _interp_seg = True
+                break
+            # 第三批 A:段首關鍵字(then python3 -c …)剝掉後再認一次(只多認,不少認)
+            _s2 = _kw_strip(_s) if _s else _s
+            if _s2 and _s2 != _s and (INTERP.search(_s2) or INTERP_CI.search(_s2)):
+                _interp_seg = True
+                break
+    if _interp_seg:
+        ihit = interp_protected_hit(_hd_free)
+        if ihit:
+            block(f"直譯器一行流改寫受保護檔案({ihit}):{_hd_free[:80]}")
     # 直譯器一行流:對**整條指令**判定,不走分段器。分段器以 ; 切段且不解析
     # 引號,而 python3 -c "import x; open('.env','w')" 這種寫法極常見,
     # 分段後受保護字面值會與 -c 落在不同段、判不出來(codex 第二輪實測命中)。
@@ -638,6 +975,110 @@ elif tool == "Bash":
         ihit = interp_protected_hit(cmd)
         if ihit:
             block(f"直譯器一行流改寫受保護檔案({ihit}):{cmd[:80]}")
+    # 2026-12-21 疊加(M1 同批):直譯器一行流**刪除**受保護檔。WRITER_FUNC 刻意不含 remove
+    # (泛用動詞,見上),這裡只認明確的刪檔 API:os.remove/os.unlink、perl 的 unlink "x"
+    # (無括號)、node 的 .rm/.rmSync(含 require('fs').rmSync)、Ruby File.delete、FileUtils.rm*、
+    # send2trash。
+    DELETE_FUNC = (r"(?:\bos\s*\.\s*(?:remove|unlink)|\bunlink|"
+                   r"\.\s*rm(?:Sync|_f|_r|_rf)?|\bFile\s*\.\s*delete|\bsend2trash)")
+    if INTERP.search(cmd.strip()) or INTERP_CI.search(cmd.strip()):
+        for m in QUOTED_LITERAL.finditer(cmd):
+            hit = next((p for p in re.split(r"[\s,()\[\]]+", m.group(2))
+                        if p and protected_file(p)), None)
+            if hit and re.search(DELETE_FUNC + r"\s*\(?\s*$", cmd[max(0, m.start() - 60):m.start()]):
+                block(f"直譯器一行流刪除受保護檔案({hit}):{cmd[:80]}")
+    if _interp_seg:      # 2026-12-21 第二批(第 4 條):同上,對 _hd_free 判定
+        for m in QUOTED_LITERAL.finditer(_hd_free):
+            hit = next((p for p in re.split(r"[\s,()\[\]]+", m.group(2))
+                        if p and protected_file(p)), None)
+            if hit and re.search(DELETE_FUNC + r"\s*\(?\s*$", _hd_free[max(0, m.start() - 60):m.start()]):
+                block(f"直譯器一行流刪除受保護檔案({hit}):{_hd_free[:80]}")
+    # 2026-12-21 第三批 B(code review 第三輪):直譯器從 heredoc 或 here-string 讀程式
+    # (python3 - <<'EOF' … os.remove('.env') … EOF、node <<'EOF' … rmSync('.env') … EOF、
+    # python3 <<< "…")。上面只認 -c/-e。這裡找出「段首是直譯器(python*/perl/ruby/node/php),
+    # 後面只有旗標(-c/-e/-m 除外,那時 heredoc 是資料)、可選的單獨 - 與其參數,接著 <<TAG 或 <<<」
+    # 的 heredoc 內文或 here-string,當成程式碼跑上面同一組判定(寫入 interp_protected_hit、
+    # 刪除 DELETE_FUNC),整段與逐行各跑一次(多行程式裡註解的撇號會讓整段的引號配錯)。
+    # 帶腳本檔的(python3 x.py <<EOF)heredoc 是資料,不查;管線餵直譯器(cat <<EOF | python3)
+    # 不在本次範圍。php 的寫檔 API(file_put_contents)不在寫入名單裡,與 -c 版相同。
+    INTERP_STDIN_HEAD = re.compile(r"^" + WRAP_CI + PFX + r"(?i:python[\d.]*|perl|ruby|node|php)"
+                                   r"(?:\s+(?!-\w*[ce](?:\s|$)|-m(?:\s|$))-\S+)*"
+                                   r"(?:\s+-(?:\s+[^\s<>|;&-][^\s<>|;&]*)*)?\s*$")
+
+    def _interp_stdin_head(before):
+        head = re.split(r"[;&|(]", before[-4000:])[-1].strip()   # 只看最後 4000 字(防同行大量 << 變平方級)
+        return bool(INTERP_STDIN_HEAD.match(_kw_strip(head)))
+
+    def _interp_stdin_programs(text):
+        lines = text.split("\n")
+        progs, i = [], 0
+        while i < len(lines):
+            logical = lines[i]
+            i += 1
+            while _odd_bs(logical) and i < len(lines):
+                logical = logical.rstrip("\r")[:-1] + " " + lines[i]
+                i += 1
+            if "<<" not in logical:
+                continue
+            for m in _HD2.finditer(logical):
+                # 只切最後 4000 字給 _interp_stdin_head(它本來就只看最後 4000 字;不複製整個行首)
+                is_interp = _interp_stdin_head(logical[max(0, m.start() - 4000):m.start()])
+                tag, quoted = m.group(2), bool(m.group(1))
+                b, cont = i, False
+                while i < len(lines) and (cont or lines[i].strip() != tag):
+                    cont = (not quoted) and _odd_bs(lines[i])
+                    i += 1
+                if is_interp:
+                    progs.append("\n".join(lines[b:i]))
+                if i < len(lines):
+                    i += 1             # 終止符行
+        return progs
+
+    # 2026-12-21 第三批 B 修正:here-string 原本在上面的逐行迴圈裡取「<<< 到邏輯行尾」,
+    # 引號內含換行的多行 here-string(python3 <<< "import os⏎os.remove('.env')")只取到第一行;
+    # 而且每個 <<< 都複製行首與行尾整段,同一行數千個 <<< 是平方級。改成對整條指令掃一次:
+    # 段首判斷用預先算好的分隔字元位置(二分搜尋)只切最後 4000 字;程式碼取 <<< 後面那一個 shell 字
+    # ——'…'、$'…'、"…"(可跨行;沒有收尾引號就取到指令結尾)、反斜線跳脫與一般字元相接,
+    # 遇到引號外的空白或 ;&|<>() 為止。
+    # 刻意取捨(寧可多擋):掃的是整條指令,寫檔 heredoc 的內文(cat > notes.md、commit 訊息)裡
+    # 若有一行以「直譯器 <<< 刪或寫受保護檔」開頭也會擋;-c 與 heredoc 寫法在內文裡則不擋。
+    _HS_SEP = re.compile(r"[;&|(]|(?<!\\)\n")
+    _HS_WORD = re.compile(r"[ \t]*((?:'[^']*(?:'|\Z)|\$'(?:[^'\\]|\\.)*(?:'|\Z)|"
+                          r"\"(?:[^\"\\]|\\.)*(?:\"|\Z)|\\.|\$(?!')|[^\s;&|<>()'\"\\$])*)", re.S)
+
+    def _here_string_programs(text):
+        import bisect
+        progs = []
+        if "<<<" not in text:
+            return progs
+        seps = [x.start() for x in _HS_SEP.finditer(text)]
+        for m in re.finditer(r"<<<", text):
+            k = bisect.bisect_left(seps, m.start()) - 1
+            lo = max(seps[k] + 1 if k >= 0 else 0, m.start() - 4000)
+            head = text[lo:m.start()].replace("\\\r\n", " ").replace("\\\n", " ")
+            if _interp_stdin_head(head):
+                progs.append(_HS_WORD.match(text, m.end()).group(1))
+        return progs
+
+    # 前置篩選:protected_file 命中的字面值一定含 .env 或某個 lockfile 名稱的子字串,
+    # 不含的程式(或行)不可能命中,直接略過(1MB heredoc 的效能;判定本身不變)。
+    PROT_HINT = re.compile(r"\.env|" + "|".join(re.escape(b.casefold()) for b in sorted(LOCK_BASES)))
+    if "<<" in cmd and re.search(r"(?i)python|perl|ruby|node|php", cmd):
+        for _prog in _interp_stdin_programs(cmd) + _here_string_programs(cmd):
+            if not PROT_HINT.search(_prog.casefold()):
+                continue
+            # 逐行檢查比整段嚴,是刻意的取捨(寧可多擋):例如三引號字串裡只是印出 os.remove('.env')
+            # 這段文字,整段檢查時引號配對會錯開而放行(-c 版同樣放行),逐行檢查則會擋。
+            for _piece in [_prog] + ([ln for ln in _prog.split("\n") if PROT_HINT.search(ln.casefold())]
+                                     if "\n" in _prog else []):
+                ihit = interp_protected_hit(_piece)
+                if ihit:
+                    block(f"直譯器從 heredoc/stdin 讀程式改寫受保護檔案({ihit}):{cmd[:80]}")
+                for m in QUOTED_LITERAL.finditer(_piece):
+                    hit = next((p for p in re.split(r"[\s,()\[\]]+", m.group(2))
+                                if p and protected_file(p)), None)
+                    if hit and re.search(DELETE_FUNC + r"\s*\(?\s*$", _piece[max(0, m.start() - 60):m.start()]):
+                        block(f"直譯器從 heredoc/stdin 讀程式刪除受保護檔案({hit}):{cmd[:80]}")
 
     # DROP TABLE/DATABASE/COLLECTION;TRUNCATE 有無 TABLE 關鍵字皆擋
     # (Postgres 合法省略 TABLE)。(?!-) 排除 bash `truncate -s 0 f` 旗標形式;
@@ -645,6 +1086,135 @@ elif tool == "Bash":
     if re.search(r"\b(drop\s+(table|database|collection))\b", cmd, re.I) or \
        re.search(r"\btruncate\s+(?:table\s+)?(?!-)[\"'\x60]?[A-Za-z_]", cmd, re.I):
         block("DROP/TRUNCATE 資料表")
+    # 2026-12-21 疊加(repo review M2):上面只認 SQL 字面;其中 drop collection 不是任何真實 Mongo
+    # 語法,Mongo 與各框架的清庫/清表指令原本全部放行。以下對整條指令(續行先接起)比對,
+    # 引號裡提及也會誤擋(同 DROP 的已知取捨)。只擋「刪表、刪庫、清空整庫、整表清空、
+    # 回滾 migration(down 通常 drop 表或欄位)」;deleteMany({})、DELETE FROM 不帶 WHERE、
+    # ES 的 curl -XDELETE 不擋(不屬 NEVER 字面,或無法和一般 REST 呼叫區分)。
+    def _strip_file_heredocs(text):
+        # cat/tee 寫檔的 heredoc 內文是檔案內容、不是要執行的指令(Laravel migration 的 down()
+        # 必有 Schema::dropIfExists、Go 測試常見 FlushDB),這裡的疊加檢查不看;接在管線後
+        # (cat <<EOF | mongosh)或直接餵 psql/mongosh/redis-cli/tinker 的 heredoc 照樣檢查。
+        # 上面既有的 DROP/TRUNCATE 判定不受影響(仍看整條指令)。
+        lines = text.split("\n")
+        out, i = [], 0
+        while i < len(lines):
+            ln = lines[i]
+            out.append(ln)
+            i += 1
+            m = re.search(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1", ln)
+            if not m:
+                continue
+            head = re.split(r"[;&|(]", ln[:m.start()])[-1]
+            if re.match(r"\s*(?:\S*/)?(?:cat|tee)\b", head) and "|" not in ln[m.end():]:
+                while i < len(lines) and lines[i].strip() != m.group(2):
+                    i += 1
+        return "\n".join(out)
+    _db_cmd = _strip_file_heredocs(cmd.replace("\\\r\n", " ").replace("\\\n", " "))
+    _db_cmd2 = _hd_free      # 第二批:heredoc 修正版(定義見上方 _strip_file_heredocs2)
+    _P = r"[^\n;&|]*?\s"     # 同一段內、指令名之後隔著任意參數
+    DB_WIPE_I = (   # 不分大小寫:SQL 關鍵字、Redis 指令、CLI 名稱
+        (r"\bdrop\s+(?:schema|owned\s+by)\b", "SQL DROP SCHEMA/OWNED"),
+        # Redis 只認 CLI 帶指令、管線餵 CLI、獨立成行(heredoc 餵 CLI);程式 API 見 DB_WIPE_CS;
+        # 單純提到 FlushDB 的 grep 字串不擋(例如 grep -n "FlushDB\|FlushAll")。
+        (r"\b(?:redis|valkey|keydb)-cli\b[^\n;&|]*?\bflush(?:all|db)\b", "Redis FLUSHALL/FLUSHDB"),
+        (r"\bflush(?:all|db)\b[^\n;&]*\|\s*(?:\S*/)?(?:redis|valkey|keydb)-cli\b", "Redis FLUSHALL/FLUSHDB"),
+        (r"(?m)^\s*flush(?:all|db)(?:\s+a?sync)?\s*$", "Redis FLUSHALL/FLUSHDB"),
+        (r"(?<![\w.-])dropdb(?=\s|$)", "Postgres dropdb"),
+        (r"\bmysqladmin\b" + _P + r"drop\s", "mysqladmin drop"),
+        (r"\bartisan\b" + _P + r"(?:migrate:(?:fresh|reset|refresh|rollback)|db:wipe)\b",
+         "Laravel migrate:fresh/reset/refresh/rollback、db:wipe"),
+        (r"\b(?:rails|rake)\b" + _P + r"db:(?:drop|reset|purge|truncate_all|schema:load|setup|"
+         r"rollback|migrate:(?:reset|redo|down))\b", "Rails db:drop/reset/purge/rollback 等"),
+        (r"\b(?:manage\.py|django-admin)\b" + _P + r"(?:flush|reset_db)\b", "Django flush/reset_db"),
+        (r"\b(?:manage\.py|django-admin)\b" + _P + r"migrate\s+\S+\s+zero\b", "Django migrate <app> zero"),
+        (r"\bprisma\b" + _P + r"(?:migrate\s+reset\b|db\s+push\b[^\n;&|]*?\s--(?:force-reset|accept-data-loss)\b)",
+         "Prisma migrate reset/db push --force-reset"),
+        (r"\btypeorm(?:-ts-node-\w+)?\b" + _P + r"(?:schema:drop|migration:revert)\b", "TypeORM schema:drop/migration:revert"),
+        (r"\bsequelize(?:-cli)?\b" + _P + r"db:(?:drop|migrate:undo)\b", "Sequelize db:drop/migrate:undo"),
+        (r"\bknex\b" + _P + r"migrate:(?:rollback|down)\b", "Knex migrate:rollback/down"),
+        (r"\bdoctrine:(?:database|schema):drop\b", "Doctrine database/schema:drop"),
+        (r"\bdoctrine:fixtures:load\b(?![^\n;&|]*--append)", "Doctrine fixtures:load(未帶 --append 會清庫)"),
+        (r"\bsupabase\b" + _P + r"db\s+reset\b", "Supabase db reset"),
+        (r"\bmongorestore\b" + _P + r"--drop\b", "mongorestore --drop"),
+    )
+    DB_WIPE_CS = (  # 分大小寫:程式 API(JS/Python/PHP 方法名本身分大小寫)
+        (r"\bdb\b(?:\s*\.\s*\w+|\s*\[[^\]\n]*\]|\s*\([^)\n]*\))*?\s*\.\s*drop\s*\(", "Mongo db.<collection>.drop()"),
+        (r"\b(?:dropDatabase|dropCollection|drop_database|drop_collection|dropAllTables|drop_all)\s*\(",
+         "dropDatabase/dropCollection/drop_all 等"),
+        (r"\bSchema\s*::\s*drop\w*\s*\(", "Laravel Schema::drop*"),
+        (r"\brunCommand\s*\(\s*\{\s*['\"]?drop(?:Database)?['\"]?\s*:", "Mongo runCommand drop"),
+        (r"(?:->|::)\s*truncate\s*\(", "Laravel ->truncate()/Model::truncate()"),
+        # redis-py/ioredis/predis 的方法名是小寫 flushdb()/flushall();Go 的 FlushDB() 不比
+        # (Go 原始碼不會在 shell 指令裡直接執行,比了的話 python heredoc 改 Go 檔時會誤擋)。
+        (r"\.\s*flush(?:all|db)\s*\(", "Redis flushall()/flushdb()"),
+    )
+    for _pat, _label in DB_WIPE_I:
+        if re.search(_pat, _db_cmd, re.I):
+            block(f"刪除或清空資料庫/資料表({_label})")
+    for _pat, _label in DB_WIPE_CS:
+        if re.search(_pat, _db_cmd):
+            block(f"刪除或清空資料庫/資料表({_label})")
+    # 2026-12-21 第二批(code review 第 1–3 條):同一組比對對 _db_cmd2 再跑一遍(兩份相同就省略)。
+    if _db_cmd2 != _db_cmd:
+        for _pat, _label in DB_WIPE_I:
+            if re.search(_pat, _db_cmd2, re.I):
+                block(f"刪除或清空資料庫/資料表({_label})")
+        for _pat, _label in DB_WIPE_CS:
+            if re.search(_pat, _db_cmd2):
+                block(f"刪除或清空資料庫/資料表({_label})")
+    # 2026-12-21 第二批(Laravel 多連線與 laravel-mongodb):上面的
+    # Schema::drop* 只認 Schema:: 直接接 drop,經 connection() 鏈出去的、DB facade 拿到 MongoDB
+    # 原生物件再 drop 的、Redis facade 與 Artisan::call 都放行。PHP 的類別與方法名不分大小寫,
+    # 這組用 re.I。->drop( 只在 Schema::/DB:: 鏈、getCollection/getMongoDB/getDatabase/
+    # getSchemaBuilder(...) 之後或 raw(fn) 閉包裡才算(單看 ->drop( 太廣)。逐項取捨見 tests 的
+    # 12-21 第二批註解;deleteMany([])、->delete() 不帶 where、dropColumn/dropIndex 不擋。
+    _ARGS = r"\((?:[^()\n]|\([^()\n]*\))*\)"
+    _CHAIN = r"(?:\s*->\s*\w+\s*" + _ARGS + r")"
+    DB_WIPE_LARAVEL = (
+        (r"\bSchema\s*::\s*drop\w*\s*\(", "Laravel Schema::drop*"),
+        (r"\bSchema\s*::\s*\w+\s*" + _ARGS + _CHAIN + r"*?\s*->\s*drop\w*\s*\(",
+         "Laravel Schema::connection(..)->drop*"),
+        (r"\bDB\s*::\s*\w+\s*" + _ARGS + _CHAIN + r"*?\s*->\s*"
+         r"drop(?:IfExists|AllTables|AllViews|AllTypes|Collection|Database)?\s*\(",
+         "Laravel DB::connection(..)->…->drop()"),
+        (r"->\s*(?:getCollection|getMongoDB|getDatabase|getSchemaBuilder)\s*" + _ARGS +
+         r"\s*->\s*drop(?:IfExists|AllTables|Collection|Database)?\s*\(",
+         "laravel-mongodb getCollection()/getMongoDB()->drop()"),
+        (r"(?:->|::)\s*raw\s*\(\s*(?:static\s+)?(?:function|fn)\b[^\n]{0,300}?->\s*drop\s*\(",
+         "laravel-mongodb raw(fn($c) => $c->drop())"),
+        (r"(?:->|::)\s*flush(?:all|db)\s*\(", "Redis::flushdb()/->flushall()"),
+        (r"\bArtisan\s*::\s*(?:call|queue)\s*\(\s*['\"](?:migrate:(?:fresh|reset|refresh|rollback)|db:wipe)\b",
+         "Artisan::call('migrate:fresh' 等)"),
+    )
+    for _src in ((_db_cmd,) if _db_cmd2 == _db_cmd else (_db_cmd, _db_cmd2)):
+        for _pat, _label in DB_WIPE_LARAVEL:
+            if re.search(_pat, _src, re.I):
+                block(f"刪除或清空資料庫/資料表({_label})")
+    # 2026-12-21 第三批 C(code review 第三輪):Blueprint 閉包裡的 drop——Schema::table('users',
+    # function ($t) { $t->drop(); })、Schema::connection('mongodb')->table('x', fn($c) => $c->drop())、
+    # $t->dropIfExists()。上面的 Schema::…->drop* 規則只看 Schema 鏈本身。這裡找 Schema::table( 或
+    # Schema::<方法>(..)->table( 的參數列(依括號配對找到對應的 ),最多 4000 字,可跨行),參數列內
+    # 出現 ->drop( 或 ->dropIfExists( 就擋。->dropColumn/dropIndex/dropForeign/dropTimestamps 等
+    # 不擋(只刪欄位或索引)。比對對象同上(_db_cmd/_db_cmd2,寫檔 heredoc 的 migration 內文不看);
+    # PHP 名稱不分大小寫,用 re.I。括號配對不理引號(字串裡的括號會讓範圍偏短或偏長)。
+    BLUEPRINT_TABLE = re.compile(r"\bSchema\s*::\s*(?:\w+\s*" + _ARGS + _CHAIN + r"*?\s*->\s*)?"
+                                 r"table\s*\(", re.I)
+    BLUEPRINT_DROP = re.compile(r"->\s*drop(?:IfExists)?\s*\(", re.I)
+    for _src in ((_db_cmd,) if _db_cmd2 == _db_cmd else (_db_cmd, _db_cmd2)):
+        if not re.search(r"(?i)schema", _src) or not re.search(r"(?i)drop", _src):
+            continue
+        for _m in BLUEPRINT_TABLE.finditer(_src):
+            _depth, _j, _end = 1, _m.end(), min(len(_src), _m.end() + 4000)
+            while _j < _end and _depth:
+                _c = _src[_j]
+                if _c == "(":
+                    _depth += 1
+                elif _c == ")":
+                    _depth -= 1
+                _j += 1
+            if BLUEPRINT_DROP.search(_src, _m.end(), _j):
+                block("刪除或清空資料庫/資料表(Laravel Schema::table(.., fn($t) => $t->drop()))")
 
     # 攔截 terraform、tofu 與 terragrunt 的直接銷毀指令，包含 apply -destroy。
     # 一般 apply 的確認仍依 global-contract.md §3。字串裡提及命令可能誤擋，

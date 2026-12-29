@@ -14,6 +14,9 @@ ALERTS_FINAL="$HOME/.claude/security-scan-alerts.txt"
 # 中途 crash 更是永久丟失上一輪結果（告警檔是這個防線唯一的輸出）。
 LOG="$LOG_FINAL.partial"
 ALERTS="$ALERTS_FINAL.partial"
+# 7b 的 audit 合併暫存檔。必須在下面的 EXIT trap 之前賦值，否則 trap 會吃到環境帶進來的同名變數
+# 而刪掉不相干的檔。檔名帶 PID：鎖失效、兩個掃描並行時各用各的，不互刪。
+AUDIT_RESULTS="$HOME/.claude/.security-scan-audit.$$.partial"
 TIMESTAMP_FILE="$HOME/.claude/.security-scan-last-run"
 START_TIMESTAMP_FILE="$HOME/.claude/.security-scan-last-start"
 LOCK_DIR="$HOME/.claude/.security-scan.lock"
@@ -122,7 +125,7 @@ elif [ -e "$LOCK_MARK" ]; then
   _MARK_ODD="$LOCK_MARK"   # 目錄、FIFO 等：不讀不刪，告警段報出
 fi
 # 中止時清掉 .partial（沒發布就不算數），並釋放鎖
-trap 'rm -f "$LOG" "$ALERTS" 2>/dev/null; rm -f "$LOCK_DIR/pid" 2>/dev/null; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+trap 'rm -f "$LOG" "$ALERTS" "$AUDIT_RESULTS" 2>/dev/null; rm -f "$LOCK_DIR/pid" 2>/dev/null; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
 
 # start 時間寫入新檔(2026-07-31):hook 的節流判斷取 last-start 與 last-run
 # 兩者較新者，避免「掃描仍在進行中」或「剛 crash、只有 start 沒有 run」時
@@ -590,6 +593,42 @@ _timeout() {
   else perl -e 'alarm shift; exec @ARGV' "$secs" "$@" 2>/dev/null; fi
 }
 
+# 本輪有漏洞的 audit 結果先記在這裡，兩個迴圈跑完由 audit_flush 合併告警：同一 repo 的多個
+# worktree lockfile 相同，逐目錄告警會把真正的新告警淹沒。用檔案是因為迴圈在 pipeline 的
+# subshell 裡、變數帶不出來；每筆五欄、各以 NUL 結尾（路徑含任何字元都不會串欄）。
+# 開跑前清掉已死行程留下的殘檔（SIGKILL 等）；檔名裡的行程還活著的一律不動。
+# 用 ps -p 而非 kill -0：後者對別的使用者的行程回 EPERM，會把活的當成死的。PID 1 必定存在，
+# 查不到它代表 ps 不可用或看不到別人的行程（精簡版 ps、沙盒、hidepid），此時一律不刪。
+for _st in "$HOME/.claude"/.security-scan-audit.*.partial; do
+  if [ -L "$_st" ]; then
+    rm -f "$_st" 2>/dev/null
+    alert "狀態檔曾是 symlink，已移除（可能是攻擊或誤設）：$_st"
+  elif [ -f "$_st" ]; then
+    _pid=${_st##*/.security-scan-audit.}
+    _pid=${_pid%.partial}
+    case "$_pid" in ''|*[!0-9]*) continue ;; esac
+    ps -p 1 >/dev/null 2>&1 || continue
+    ps -p "$_pid" >/dev/null 2>&1 || rm -f "$_st" 2>/dev/null
+  elif [ -e "$_st" ]; then
+    alert "掃描暫存檔不是一般檔（目錄或特殊檔，未讀取、未刪除，請人工檢查）：$_st"
+  fi
+done
+# 本輪自己的路徑：PID 重用留下的同名檔不得讀進本輪（FIFO 留著的話寫入會卡死）。
+rm -f "$AUDIT_RESULTS" 2>/dev/null
+# 先建空檔，audit_flush 才分得出「本輪沒有漏洞」（空檔）與「記下的結果不見了」（檔案消失）。
+# 路徑上還有任何東西就不建：對 FIFO 開檔會永久阻塞。noclobber 補檢查與建檔之間的空檔，讓後到的
+# symlink 不會害它指向的一般檔被清空；它擋不了 FIFO 或裝置（含指向它們的 symlink），那段極短空檔
+# 仍在。沒建成（或本輪不跑 audit）就維持 0：audit_project 全部直接告警、不經暫存檔，沒有東西可遺失。
+AUDIT_TMP_CREATED=0
+if [ "$NETWORK_OK" -eq 1 ] && [ ! -e "$AUDIT_RESULTS" ] && [ ! -L "$AUDIT_RESULTS" ] \
+   && ( set -C; : > "$AUDIT_RESULTS" ) 2>/dev/null; then
+  AUDIT_TMP_CREATED=1
+fi
+
+_audit_tmp_usable() {
+  [ "$AUDIT_TMP_CREATED" -eq 1 ] && [ -f "$AUDIT_RESULTS" ] && [ ! -L "$AUDIT_RESULTS" ]
+}
+
 audit_project() {
   [ "$NETWORK_OK" -eq 1 ] || return 0
   local project_dir="$1"
@@ -647,7 +686,10 @@ audit_project() {
     fi
     total=$(( high + critical ))
     if [ "$total" -gt 0 ]; then
-      alert "$tool audit: $project_dir → $critical critical, $high high (run '$tool audit' for details)"
+      # 寫不進暫存檔就照舊直接告警——寧可重複，不可漏報。檔案中途消失時不重建（>> 會重建），
+      # 否則 audit_flush 看到檔案還在，先前記下的結果就靜默遺失
+      _audit_tmp_usable && printf '%s\0%s\0%s\0%s\0%s\0' "$tool" "$lock_sig" "$critical" "$high" "$project_dir" 2>/dev/null >> "$AUDIT_RESULTS" \
+        || alert "$tool audit: $project_dir → $critical critical, $high high (run '$tool audit' for details)"
     else
       info "$tool audit clean: $project_dir"
     fi
@@ -655,6 +697,46 @@ audit_project() {
     # 七天窗口;NETWORK_OK 閘門已擋住離線時的重試風暴)。
     date +%s > "$cache_file"
   fi
+}
+
+# 依（tool、lock_sig、critical、high）分組，每組只發一行 alert，其餘目錄列在該行尾註、並寫進 log。
+# lock_sig 空字串代表不知道 lockfile 內容是否相同，不合併。
+audit_flush() {
+  [ "$AUDIT_TMP_CREATED" -eq 1 ] || return 0
+  if ! _audit_tmp_usable || [ ! -r "$AUDIT_RESULTS" ]; then
+    # 用 alert 不用 degrade：降級會讓下個 session 立刻重掃並蓋掉這條告警，但快取已寫、重掃補不回結果
+    alert "audit 結果暫存檔中途消失或無法讀取，本輪 audit 結果可能遺失，且七天快取已寫、不會自動重掃；請手動跑 npm／pnpm audit，或清空 $AUDIT_CACHE_DIR 後重掃"
+    return 0
+  fi
+  local tool sig critical high dir key i found extra n=0
+  local -a keys tools crits highs dirs extras others
+  while IFS= read -r -d '' tool && IFS= read -r -d '' sig && IFS= read -r -d '' critical \
+        && IFS= read -r -d '' high && IFS= read -r -d '' dir; do
+    # audit_project 只會寫出十進位整數，超大數字溢位時為負；其他形態是檔案損壞，照報但不合併
+    case "${critical#-}" in ''|*[!0-9]*) critical="?"; sig="" ;; esac
+    case "${high#-}" in ''|*[!0-9]*) high="?"; sig="" ;; esac
+    key="$tool|$sig|$critical|$high"
+    found=-1
+    if [ -n "$sig" ]; then
+      for ((i = 0; i < n; i++)); do
+        [ "${keys[i]}" = "$key" ] && { found=$i; break; }
+      done
+    fi
+    if [ "$found" -ge 0 ]; then
+      extras[found]=$(( extras[found] + 1 ))
+      others[found]="${others[found]}${others[found]:+、}$dir"
+      info "$tool audit: lockfile 與 ${dirs[found]} 相同、併入該行告警: $dir → $critical critical, $high high"
+    else
+      keys[n]=$key; tools[n]=$tool; crits[n]=$critical; highs[n]=$high; dirs[n]=$dir; extras[n]=0; others[n]=""
+      n=$((n + 1))
+    fi
+  done < "$AUDIT_RESULTS"
+  for ((i = 0; i < n; i++)); do
+    extra=""
+    [ "${extras[i]}" -gt 0 ] && extra="；另有 ${extras[i]} 個 lockfile 與結果相同的目錄：${others[i]}"
+    alert "${tools[i]} audit: ${dirs[i]} → ${crits[i]} critical, ${highs[i]} high (run '${tools[i]} audit' for details)$extra"
+  done
+  rm -f "$AUDIT_RESULTS" 2>/dev/null
 }
 
 find "$SCAN_ROOT" -maxdepth 5 -name "package-lock.json" -not -path "*/node_modules/*" -not -path "*/Library/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
@@ -665,6 +747,7 @@ if command -v pnpm >/dev/null 2>&1; then
     audit_project "$(dirname "$lock")" "pnpm"
   done
 fi
+audit_flush
 
 # 7. ~/.ssh/authorized_keys entry count (info only)
 if [ -f "$HOME/.ssh/authorized_keys" ]; then

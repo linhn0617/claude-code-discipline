@@ -57,6 +57,8 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   deny 規則、hooks）就不要只靠規則。
 - **hooks 是 regex 層**：擋的是 agent 日常會意外寫出的形態，不是 sandbox。
   測試末行標明已知缺口的數量與範圍。
+- **hooks 判不出來時會放行**：驗證門與大檔門會把原因記在本機（見下方「Hook 行為」），
+  但逾時被終止、根本沒被呼叫、或紀錄寫不進去時不會有紀錄；沒看到提示不等於正常。
 - **`permissions.ask` 在 auto mode 下有已知上游 bug**（2026-08-15 實測，
   詳見 `rules/security.md` §5 與 anthropics/claude-code#83766）：命中 ask
   規則的動作可能零提示直接執行。真紅線用 `deny` 或 hook，別依賴 ask。
@@ -66,17 +68,24 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 ## Hook 行為
 
 - **安全門**涵蓋常見 shell 包裝、遞迴刪除、破壞性 Git／SQL、保護檔改寫與 Terraform
-  銷毀操作。Bash 分析逾 6 秒即攔截。一般 Terraform apply 依工程契約先確認。
+  銷毀操作，也擋刪除或還原保護檔，以及常見框架與資料庫工具的清庫、清表、回滾
+  migration 指令。保護檔名不分大小寫（全小寫的 `manifest.toml` 除外）；已知誤擋：指令裡的
+  Go 範本欄位 `{{ .Env.X }}`。輸入夾雜非 UTF-8 位元組時照常判定。
+  Bash 分析逾 6 秒即攔截。一般 Terraform apply 依工程契約先確認。
 - **驗證門**會參考 transcript 與 Git 工作目錄中的近期變動，忽略 harness 注入的通知、
   自動續跑與壓縮摘要，並辨認 `timeout`／`gtimeout` 包裝的測試指令。最多掃兩個
   Git 根目錄，每處 `rev-parse` 限 2 秒、`status` 限 5 秒，技能清單查詢另限 2 秒。Stop hook 提醒一次；
-  實際測試結果與 PASS／FAIL／INCONCLUSIVE 由 verifier 查證。
+  實際測試結果與 PASS／FAIL／INCONCLUSIVE 由 verifier 查證。輸入很大（MB 級）時照常判定。
 - **大檔門**攔下常見命令無分段整讀大檔與過大的 head／tail 範圍。分段 Read、篩選用
   管線和輸出重導向仍可用，動態及間接讀取的限制見腳本說明。
 - **供應鏈掃描**檢查專案設定與 skill 內容裡常見的混淆執行特徵。掃描降級時保留可用的
-  上次完成資訊；SessionStart 印出的時間戳可用來確認結果何時取得。
+  上次完成資訊；SessionStart 印出的時間戳可用來確認結果何時取得。lockfile 與 audit 結果
+  相同的目錄（例如同一 repo 的多個 worktree）合併成一行告警。
 - **Skill 檢查**比對已啟用與已歸檔名稱。可用 `SKILL_INTEGRITY_WATCH` 額外監看
   一個未留同名歸檔項目的 skill。
+- **放行紀錄**：驗證門與大檔門因故障判不出來而放行時，在
+  `~/.local/state/claude-gates/failopen.log` 記一行時間、hook 名與固定代碼，不含指令、路徑或
+  對話內容；Skill 檢查在開場顯示近 7 天的次數。安全門目前不寫這份紀錄。
 
 ## 維護原則
 

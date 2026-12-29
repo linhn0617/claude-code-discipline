@@ -22,14 +22,60 @@
 
 exec 3<&0
 python3 - <<'PY'
-import json, os, re, shlex, stat, sys
+import errno, json, os, re, shlex, stat, sys
+
+FAILOPEN = set()   # 本次「判不出來」的原因代碼；真的放行時才寫進紀錄檔
+
+
+def log_failopen(gate):
+    """2026-12-29：因故障判不出來而放行時，在本機紀錄檔留一行「epoch、hook 名、固定代碼」，
+    開場由 skills-integrity-check.sh 顯示。只留紀錄、不改判定；寫入的任何失敗都當沒發生。
+    指令、路徑、例外訊息一律不寫（可能含 secret）。新增代碼要同步 skills-integrity-check.sh 的清單。"""
+    if not FAILOPEN:
+        return
+    try:
+        import stat as _stat
+        import time as _time
+        d = os.path.expanduser("~/.local/state/claude-gates")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        p = os.path.join(d, "failopen.log")
+        # NOFOLLOW：不沿 symlink 寫到別的檔；NONBLOCK：被換成 FIFO 時不卡到 hook 逾時
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(p, flags, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not _stat.S_ISREG(st.st_mode):
+                return
+            if st.st_size >= 65536:
+                os.replace(p, p + ".1")
+                os.close(fd)
+                fd = -1
+                fd = os.open(p, flags, 0o600)
+            now = int(_time.time())
+            os.write(fd, "".join(f"{now}\t{gate}\t{c}\n" for c in sorted(FAILOPEN)).encode())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except Exception:
+        pass
+
+
+def allow():
+    log_failopen("read-gate")
+    sys.exit(0)
+
 
 try:
-    data = json.load(os.fdopen(3, "r"))
+    # surrogateescape、去 NUL（2026-12-29）：舊版遇到一個解不開的位元組或原始 NUL 就丟例外而整支放行。
+    # 編碼仍照 locale（不用 verify-gate 的 fsdecode）：解得開的輸入，判定才會與舊版完全相同
+    with os.fdopen(3, "r", errors="surrogateescape") as f:
+        data = json.loads(f.read().replace("\0", ""))
 except Exception:
-    sys.exit(0)  # fail-open
+    FAILOPEN.add("bad_input")
+    allow()  # fail-open
 if not isinstance(data, dict):
-    sys.exit(0)
+    FAILOPEN.add("bad_input")
+    allow()
 
 MAX_BYTES = 100_000
 MAX_LINES = 1000
@@ -41,7 +87,10 @@ def too_big(path):
     """超過門檻回描述字串,否則回 None。檔案不存在/讀不到 → None(fail-open)。"""
     try:
         st = os.stat(path)
-    except OSError:
+    except OSError as e:
+        # 檔案不存在（含名稱長到不可能存在）是正常情況：工具自己會報錯
+        if e.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+            FAILOPEN.add("stat_error")
         return None
     # 2026-10-20:只檢查一般檔。FIFO／字元裝置(/dev/zero)的 size 是 0,第一版拿掉小檔捷徑後
     # 會被打開數行而卡到 hook 逾時(verifier 實測 FIFO 卡 10 秒)。
@@ -60,6 +109,7 @@ def too_big(path):
                     if lines > MAX_LINES:
                         break
         except OSError:
+            FAILOPEN.add("open_error")
             lines = None
     if size > MAX_BYTES or (lines is not None and lines > MAX_LINES):
         return f"{size // 1024}KB" + ((f"/>{MAX_LINES} 行" if lines > MAX_LINES else f"/{lines} 行") if lines is not None else "")
@@ -78,27 +128,38 @@ def block(path, desc, how):
 
 
 tool = data.get("tool_name", "")
+if not tool:   # 欄位缺漏多半是 harness 改了輸入格式，整支會從此失效，所以要記（Read／Bash 的欄位同理）
+    FAILOPEN.add("bad_input")
+    allow()
 ti = data.get("tool_input", {}) or {}
 if not isinstance(ti, dict):
-    sys.exit(0)
+    FAILOPEN.add("bad_input")
+    allow()
 
 # ---------- Read 工具(原有邏輯,行為不變) ----------
 if tool == "Read":
     path = ti.get("file_path", "")
+    if not isinstance(ti.get("file_path"), str):
+        FAILOPEN.add("bad_input")
     if not path or ti.get("offset") is not None or ti.get("limit") is not None:
-        sys.exit(0)  # 分段讀一律放行
+        allow()  # 分段讀一律放行
     desc = too_big(path)
     if desc:
         block(path, desc, "用 offset/limit 分段讀")
-    sys.exit(0)
+    allow()
 
 # ---------- Bash 工具(2026-09-05 擴充) ----------
 if tool != "Bash":
     sys.exit(0)
 
 cmd = ti.get("command", "") or ""
-if not isinstance(cmd, str) or not cmd:
-    sys.exit(0)
+if not isinstance(cmd, str):
+    FAILOPEN.add("bad_input")
+    allow()
+if not cmd:
+    if not isinstance(ti.get("command"), str):
+        FAILOPEN.add("bad_input")
+    allow()
 cwd = data.get("cwd") or os.getcwd()
 
 WHOLE_FILE = {"cat", "less", "more", "bat"}
@@ -246,5 +307,24 @@ for seg in re.split(r"&&|\|\||[;\n]", cmd):
         if desc:
             block(op, desc, "用 head/tail -n、sed -n 'a,bp' 或 grep 取需要的段")
 
-sys.exit(0)
+allow()
 PY
+rc=$?
+# 2026-12-29：python 起不來或崩潰時裡面沒機會留紀錄，在這裡補一行（格式同 log_failopen）。
+# 用絕對路徑：python3 找不到多半就是 PATH 壞了。最後一律以原本的 rc 結束。
+case $rc in
+  0|2) ;;
+  *)
+    case $rc in 127) why=python_missing ;; 126) why=python_exec ;; *) why=crash ;; esac
+    log="$HOME/.local/state/claude-gates/failopen.log"
+    (
+      umask 077
+      /bin/mkdir -p "${log%/*}"
+      if [ ! -L "$log" ] && { [ ! -e "$log" ] || [ -f "$log" ]; }; then
+        [ "$(/usr/bin/wc -c < "$log")" -ge 65536 ] && /bin/mv -f "$log" "$log.1"
+        printf '%s\tread-gate\t%s\n' "$(/bin/date +%s)" "$why" >> "$log"
+      fi
+    ) >/dev/null 2>&1
+    ;;
+esac
+exit $rc
