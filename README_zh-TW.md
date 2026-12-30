@@ -36,7 +36,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 
 ## 支援平台與前置需求
 
-回歸測試實跑過的環境（2026-12-30）。跑到的案例全部通過，但每個環境都有做不出來而略過的案例：
+回歸測試實跑過的環境（2026-12-31）。跑到的案例全部通過，但每個環境都有做不出來而略過的案例：
 
 | 環境 | bash | python3 | 略過的案例 |
 |---|---|---|---|
@@ -45,7 +45,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 | Debian 13 容器（arm64） | 5.2.37 | 3.13 | 同上 |
 | Ubuntu 22.04 容器（arm64） | 5.1.16 | 3.10 | 同上 |
 
-容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。每次略過都會印一行「註：」。當天最後一次改動（多擋幾種 `sed`、`rm` 寫法，registry 告警不印值）只在 macOS 與 Debian 12 容器重跑。
+容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。容器也略過 5 條需要 `ja_JP.eucJP` 或 `en_US.ISO8859-1` 語系的案例，這 5 條裡只有 1 條會印一行「註：」；上面其他的略過都會印。
 
 - **未驗證**：WSL、x86_64、Alpine（預設沒有 bash）、python 3.9 以下。供應鏈掃描判讀 audit 結果
   （讀出漏洞數、依判讀結果發告警、寫快取）的那段在 Linux 上沒有跑過；合併規則本身有一條不靠 `jq` 的案例跑過。
@@ -93,10 +93,12 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 
 ## Hook 行為
 
-- **安全門**涵蓋常見 shell 包裝、遞迴刪除、破壞性 Git／SQL、保護檔改寫與 Terraform
+- **安全門**涵蓋常見 shell 包裝、遞迴刪除、破壞性 Git／SQL（含 `git clean --force` 的縮寫 `--f`、`--fo`、`--for`、`--forc`）、保護檔改寫與 Terraform
   銷毀操作，也擋刪除或還原保護檔，以及常見框架與資料庫工具的清庫、清表、回滾
   migration 指令。保護檔名不分大小寫（全小寫的 `manifest.toml` 除外）；已知誤擋：指令裡的
-  Go 範本欄位 `{{ .Env.X }}`。輸入夾雜非 UTF-8 位元組時照常判定。
+  Go 範本欄位 `{{ .Env.X }}`；以及引號內的多道指令會被當成一段，例如
+  `bash -c "sed -i s/a/b/ package.json && git add package-lock.json"` 會被擋，即使 `sed` 沒有改到 lockfile
+  （不包 `bash -c` 就放行）。輸入夾雜非 UTF-8 位元組時照常判定。
   Bash 分析逾 6 秒即攔截。一般 Terraform apply 依工程契約先確認。
 - **驗證門**會參考 transcript 與 Git 工作目錄中的近期變動，忽略 harness 注入的通知、
   自動續跑與壓縮摘要，並辨認 `timeout`／`gtimeout` 包裝的測試指令。最多掃兩個
@@ -111,13 +113,24 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   掃描乾淨時什麼都不印。`setup.sh` 沒有略過它的開關，不要的話事後刪掉 `settings.json` 裡 SessionStart 的
   `security-scan-hook.sh` 條目（重跑 `setup.sh` 會加回來）。
   它讀取的對象包括：Claude Code 與 Codex 設定、專案設定與 skill 內容、shell 啟動檔、npm registry 設定、
-  `.vscode/tasks.json`、`package.json`、lockfile、Python 相依檔與 GitHub workflow 檔（非官方 npm registry 的告警不印出 registry 的值，因為可能夾帳密，只提示去哪裡看）；另外把
+  `.vscode/tasks.json`、`package.json`、lockfile、Python 相依檔與 GitHub workflow 檔（非官方 npm registry 的告警不印出 registry 的值，因為可能夾帳密，只提示去哪裡看；`~/.npmrc` 含 NUL 位元組時，告警改說無法可靠解析、請人工檢查）；另外把
   `~/.ssh/authorized_keys` 的大略行數（不含金鑰內容）記進 log，並列出 AI 工具目錄近期改過的檔；完整清單以腳本為準。
+  `package.json` 與 lockfile 告警裡的套件名只會是掃描清單上寫死的字，不照抄被掃描檔案裡的名稱；清單寫死完整名稱的，lockfile 告警可能附版本，
+  也常常只有名稱（例如 lockfile 解析失敗或沒有 `python3` 時），要知道是哪一版得自己打開檔案看。清單只指定範圍的
+  （如 `@uipath/`）命中時只印範圍、不印是哪個套件，要自己打開檔案看；同一個 lockfile 裡同一範圍命中多筆、訊息相同的併成一則。
+  **已知缺口**：`package.json` 或 lockfile 含 NUL 位元組、或整份以 UTF-16 存檔時，比對不可靠，有的會告警、有的不會，
+  所以這種檔沒有告警不代表沒問題。
   腳本除了上述 npm／pnpm 的請求外不上傳任何東西；告警（含檔案路徑）會在開場印出，因此會進入對話內容。
   缺工具時可能無聲失效：沒有 `jq` 時 audit 仍會連 registry，但結果直接丟棄、不提示；沒有 `tee` 時多數告警
-  寫不出來，包括「必要工具缺席」那一條。掃描降級（例如缺 `find`、`grep`、`sed` 或 `tee`）時只保留
+  寫不出來，包括「必要工具缺席」那一條；沒有雜湊工具（`shasum` 與 `sha256sum` 都沒有）時 audit 結果不快取、不合併，
+  每次掃描都會對每個目錄重跑、各報一行。掃描降級（例如缺 `find`、`grep`、`sed` 或 `tee`）時只保留
   上次完成的時間、下個 session 重試，所以顯示的告警可能來自降級的那一輪；SessionStart 印出的時間戳是上次完成的時間。lockfile 與 audit 結果
   相同的目錄（例如同一 repo 的多個 worktree）合併成一行告警。
+  **從舊版升級之後**，舊的告警檔在下一次掃描完成前仍會在開場印出，內容可能含舊版留下的 registry 值。請手動重跑一次掃描：
+  `bash ~/.claude/security-scan.sh`。它不受 24 小時間隔限制，跑完會換掉 `~/.claude/security-scan-alerts.txt`
+  與 `~/.claude/security-scan.log`。若另一個掃描正在跑，它會立刻結束、沒有錯誤訊息，也什麼都不換，所以要確認：
+  掃描前先跑 `date`，掃描後跑 `grep 'scan started' ~/.claude/security-scan.log`；開始時間早於 `date` 印的時間，
+  就代表那份 log 不是你這次掃描的，等一下再重跑。被強制終止的掃描留下的鎖，至少兩小時內也會這樣不出聲地擋下新的掃描（鎖裡記的行程編號被別的行程重用時，最長十二小時）。重跑前先看過舊告警：已快取的 audit 結果最多七天內不會再報一次。
 - **Skill 檢查**比對已啟用與已歸檔名稱。可用 `SKILL_INTEGRITY_WATCH` 額外監看
   一個未留同名歸檔項目的 skill。
 - **放行紀錄**：驗證門與大檔門因故障判不出來而放行時，在

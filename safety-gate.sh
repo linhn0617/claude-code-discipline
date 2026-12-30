@@ -45,6 +45,8 @@
 # (5) 沿用的已知誤擋:檔名以寫入指令名開頭的腳本(cp-assets.sh .env、install.sh .env)
 #     仍會被當成寫入指令——11-17 試過收緊邊界,結果 tee<<<、tee>/dev/null 這類真寫入漏掉。
 # 加引號的指令名、反斜線前綴、eval、env -i 屬刻意規避,不補(見 tests 的 KNOWN_GAP)。
+# grm -rf(g 前綴的 coreutils 指令名)與帶路徑或版本號的直譯器一行流(/usr/bin/python3 -c、python3.12 -c 寫 .env)
+# 實測放行;記為已知繞法、不補(同見 KNOWN_GAP)。
 # 2026-12-07 疊加(實測 `RM -rf ~` 原本放行):macOS 預設檔案系統不分大小寫,指令名
 # (rm、git、find、寫入指令、直譯器、sudo 等包裝詞、sh -c)另跑一遍不分大小寫的比對(*_CI),
 # 既有檢查原文不動、先跑;參數(--hard、-f、分支名、檔名)仍分大小寫。git 子命令不折:
@@ -228,6 +230,16 @@ elif tool == "Bash":
     # 位置參數之後(git reset HEAD --hard 合法)。
     GIT_RESET = re.compile(GIT_HEAD + r"reset\b(?:\s+\S+)*?\s+--ha(?:r(?:d)?)?\b")
     GIT_CLEAN = re.compile(GIT_HEAD + r"clean\s(?:[^|;&]*\s)?(?:-\w*[fdxX]|--force\b)")
+    # 2026-12-30 疊加:git 接受 --force 的縮寫 --f、--fo、--for、--forc(git 2.56.1 與
+    # Apple git 2.50.1 在暫存 repo 實跑都會刪檔),上面只認完整拼法。原 pattern 不動,只多一支聯集。
+    # 後面接字母、數字、_、=、-、.、/ 的不算:--format、--forcee、--forc=x、--forc. git 都拒絕。
+    # 誤擋與漏擋都跟上面的完整拼法 --force 同類(下列各例換成 --force 改前就是這個結果),不只這幾種:
+    # 會誤擋(實跑不刪檔):git clean -n --forc、git clean -- --forc、git clean -e --forc、git clean --forc --no-force;
+    # 引號或 heredoc 裡只是提到、但前面剛好是換行、| 或 ; 的(commit 訊息第二行寫 git clean --forc、grep -E 'a|git clean --forc'、
+    # git commit -m 'fix; git clean --forc')。
+    # 仍放行(實跑會刪檔):旗標加引號(git clean "--forc")、前面的引號裡有 ; | &(git clean -e 'a;b' --forc)。
+    GIT_CLEAN_ABBR = r"clean\s(?:[^|;&]*\s)?--f(?:o(?:r(?:c)?)?)?(?![\w=./-])"
+    GIT_CLEAN = re.compile(GIT_CLEAN.pattern + r"|" + GIT_HEAD + GIT_CLEAN_ABBR)
     WRITE_CMDS = re.compile(r"^" + WRAP + r"(?:cp|mv|tee|touch|truncate|ln|dd|"
                             r"rsync|install|sed\s+-\S*i|git\s+restore)\b")
     # 2026-11-17 疊加:帶絕對路徑(或 ~、$VAR、引號開頭)的寫入指令,/bin/cp x .env。
@@ -248,11 +260,12 @@ elif tool == "Bash":
     # 實測仍放行的例子(下列幾種在 tests 的 KNOWN_GAP;不是完整清單):
     # (1) 決定不再補——樣式含 | 而且:整句包在 sh -c／bash -c '…' 裡又有 cd x && 或
     #     if…then、行尾註解或前面的 heredoc 內文有撇號、反斜線續行後檔名頂格、前面有背景工作 &;perl -pi。
-    # (2) 只記錄現況、還沒決定要不要補——find -exec／xargs 帶的 sed、檔名來自變數、
+    # (2) 已接受、不補——find -exec／xargs 帶的 sed、檔名來自變數、
     #     指令名加反斜線、sed 的 w 指令寫檔。
     # 實測會誤擋的(tests 標「已知誤擋」):只讀受保護檔但樣式裡有空白隔開的 -i(sed -n 's/a/ -i /p' .env)、
     # -f 黏著的檔名含 i(sed -n -fids.sed .env);就地改一般檔但樣式提到受保護檔名
-    # (sed -E -i '' 's/copy .env to/x/' README.md);寫檔 heredoc 的內文有一行 sed -E -i '' … .env。
+    # (sed -E -i '' 's/copy .env to/x/' README.md);寫檔 heredoc 的內文有一行 sed -E -i '' … .env;
+    # 引號內多道指令被當成一段(bash -c "sed -i … package.json && git add package-lock.json")。
     SED_HEAD = re.compile(r"^" + WRAP + r"(?:\S*/)?g?sed\s")
     SED_INPLACE_TOK = re.compile(r"-[A-Za-z]*[iI]|"
                                  r"--i(?:n(?:-(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?)?(?:=.*)?$")
@@ -352,7 +365,7 @@ elif tool == "Bash":
     # 只有 WRAP_CI、GIT_HEAD_CI 由 _ci() 從原文衍生:每個替換都斷言名稱有命中,原文**刪掉或改掉**
     # 某個名稱而這裡沒跟上會在載入時就失敗(fail-open 前提下 crash 等於放行,tests 會變紅);
     # 但原文**新增**名稱(例如 WRAP 加新包裝詞)不會失敗,也不會自動有大寫版,要一併加進 _WRAP_NAMES。
-    # RM_HEAD_CI、WRITE_CMDS_CI、WRITE_ABS_CI、INTERP_CI、FIND_HEAD_CI、FIND_SHELL_HEAD_CI,
+    # RM_HEAD_CI、WRITE_CMDS_CI、WRITE_ABS_CI、INTERP_CI、SED_HEAD_CI、FIND_HEAD_CI、FIND_SHELL_HEAD_CI,
     # 以及 GIT_RESET_CI／GIT_CLEAN_CI 的 reset/clean 後半、find_delete_reason 裡的 ci 分支,
     # 是手抄的對應版本,載入時**不檢查**:改原文(例如 WRITE_CMDS 加 chmod)時要一併改這裡,
     # 並補一條大寫版測試,否則大寫寫法會漏擋且不會有測試變紅。SEG_KEY_CI、WRITE_KEY_CI 由
@@ -380,6 +393,7 @@ elif tool == "Bash":
     GIT_HEAD_CI = _ci(_ci_src(GIT_HEAD), ["git"])
     GIT_RESET_CI = re.compile(GIT_HEAD_CI + r"reset\b(?:\s+\S+)*?\s+--ha(?:r(?:d)?)?\b")
     GIT_CLEAN_CI = re.compile(GIT_HEAD_CI + r"clean\s(?:[^|;&]*\s)?(?:-\w*[fdxX]|--force\b)")
+    GIT_CLEAN_CI = re.compile(GIT_CLEAN_CI.pattern + r"|" + GIT_HEAD_CI + GIT_CLEAN_ABBR)
     WRITE_CMDS_CI = re.compile(r"^" + WRAP_CI + r"(?:(?i:cp|mv|tee|touch|truncate|ln|dd|"
                                r"rsync|install)|(?i:sed)\s+-\S*i|(?i:git)\s+restore)\b")
     WRITE_ABS_CI = re.compile(r"^" + WRAP_CI + r"[/~$'\"]\S*/(?i:cp|mv|tee|touch|truncate|ln|dd|"

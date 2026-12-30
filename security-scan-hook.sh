@@ -9,8 +9,9 @@ SCAN_SCRIPT="$HOME/.claude/security-scan.sh"
 SCAN_LOG="$HOME/.claude/security-scan.log"
 
 # Print alerts from the most recent completed scan.
-# 2026-08-07(Phase 4 #21)：告警內含來自第三方專案的檔案路徑與 .npmrc 值——
-# 那是不可信內容。惡意檔名／registry 值可以夾帶針對 AI 的指令，經由這個「可信
+# 2026-08-07(Phase 4 #21)：告警內含來自第三方專案的檔案路徑（目錄名與檔名照原樣印）——
+# 那是不可信內容。其他來自外部的只有 lockfile 的版本號（符合固定格式才印）與 npm／pnpm audit
+# 回報的漏洞數（只收數字）；2026-12-30 起套件名只印掃描清單寫死的字，registry 告警不印值。惡意檔名可以夾帶針對 AI 的指令，經由這個「可信
 # 的」hook 洗進 SessionStart context（security.md §1 明列工具輸出裡的自然語言
 # 屬不可信來源，本 hook 原本自己違反了那條）。所以：剝掉控制字元，並用明確
 # 標籤把整段標成資料。

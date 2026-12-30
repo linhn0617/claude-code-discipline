@@ -151,7 +151,7 @@ info() {
   echo "[info] $1" >> "$LOG"
 }
 
-# 要把命中內容當輸出的 grep 用這個。檔案被當成二進位（例如夾一個 NUL）時，BSD grep 與舊版 GNU grep 把
+# 判斷「有沒有命中」用這個,不拿它的輸出來顯示(要印命中內容時另用 grep -a)。檔案被當成二進位（例如夾一個 NUL）時，BSD grep 與舊版 GNU grep 把
 # 「Binary file … matches」印在 stdout，照樣觸發告警；GNU grep 3.5 起改印 stderr，stdout 全空＝漏報。
 # 把那句（只有那句）併回 stdout。LANGUAGE=en：訊息不隨語系翻譯，又不動到比對用的 LC_CTYPE。
 _grep_text() {
@@ -243,8 +243,7 @@ done
 info "Checking npm registry..."
 # 2026-12-30:registry 值可能夾帳密(https://user:pass@host/、路徑或 query 裡的
 # token),原樣印進告警會在下次開場進入對話與 log。現在兩則告警都不印值,只說去哪裡看;
-# 要不要告警的判定與改前相同(同一條管線,只把「取前三筆印出」換成「數有沒有至少一行」)。
-# 不報筆數:檔案含 NUL 或非 UTF-8 位元組時 grep／sed 的輸出行數與實際筆數對不上(改前就如此)。
+# 不報筆數,只看有沒有至少一行不是官方值。
 # 試過只留主機(檢查時兩次都找得到把秘密擺在主機位置的寫法,超長的值還會讓字串展開卡住),所以不解析值。
 if command -v npm >/dev/null 2>&1; then
   REG=$(npm config get registry 2>/dev/null)
@@ -252,13 +251,27 @@ if command -v npm >/dev/null 2>&1; then
     alert "npm registry is NOT official (值不顯示,可能含帳密;自己執行 npm config get registry 查看)"
   fi
 fi
-if [ -f "$HOME/.npmrc" ]; then
+# 2026-12-30:
+# (1) 含 NUL 時(UTF-16 存檔也是)grep 可能把整個檔當二進位,說不出有沒有非官方設定,所以只要有 NUL 就告警說
+#     「無法可靠解析」,不再比對 registry。
+# (2) 開頭有 BOM、或 registry 那一行有非 UTF-8 位元組時,改前整則告警消失(BOM 讓行首比對不到,npm 自己會略過它;
+#     後者在 UTF-8 locale 下 grep／sed 比不到或報 illegal byte sequence)。現在整條管線用 LC_ALL=C,
+#     先把非 ASCII 位元組逐個換成 ?:鍵名前後的 ? 當空白略過;值裡的留著,所以不會等於官方值、會告警。
+#     不能直接刪掉它們:刪了之後 regis<壞位元組>try.npmjs.org 會變成官方值而漏報。
+# (3) 官方值改用 -F 逐字比對:原本 . 是萬用字元,registry-npmjs.org 會被當成官方值。
+# 檔案讀不到時 NUL 數是 0,不會誤報成含 NUL(與改前一樣不告警)。
+_npmrc_nul=0
+[ -f "$HOME/.npmrc" ] && _npmrc_nul=$(LC_ALL=C tr -dc '\000' 2>/dev/null < "$HOME/.npmrc" | wc -c | tr -d '[:space:]')
+if [ "${_npmrc_nul:-0}" -gt 0 ]; then
+  alert "~/.npmrc 含 NUL 位元組、無法可靠解析,請人工檢查 registry 設定(值不顯示,可能含帳密)"
+elif [ -f "$HOME/.npmrc" ]; then
   # (2026-07-31 codex review ×2: BSD grep 不支援 (?!…) lookahead;且 substring
   # 濾法會放過 registry.npmjs.org.evil.example。改抓值後「精確比對」官方值,
   # 尾斜線正規化。)
-  bad_reg_n=$(_grep_text -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
-    | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//; s:/+$::' \
-    | grep -v -x "https://registry.npmjs.org" | wc -l | tr -d '[:space:]')
+  bad_reg_n=$(LC_ALL=C tr '\200-\377' '[?*]' 2>/dev/null < "$HOME/.npmrc" \
+    | LC_ALL=C grep -E "^[[:space:]?]*(@[^:]+:)?registry[[:space:]?]*=" \
+    | LC_ALL=C sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//; s:/+$::' \
+    | LC_ALL=C grep -v -x -F "https://registry.npmjs.org" | wc -l | tr -d '[:space:]')
   case "$bad_reg_n" in
     ''|*[!0-9]*|0) ;;
     *) alert "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定(值不顯示,可能含帳密;自己打開 ~/.npmrc 查看)" ;;
@@ -272,9 +285,22 @@ TANSTACK_BAD='@tanstack/(arktype-adapter|eslint-plugin-router|eslint-plugin-star
 MISTRAL_BAD='@mistralai/(mistralai|mistralai-azure|mistralai-gcp)'
 POISONED="\"@ctrl/tinycolor\"|\"@crowdstrike/[^\"]*\"|\"@nestjs/devtools-integration\"|\"@ahmedhfarag/ngx-perfect-scrollbar\"|\"@ahmedhfarag/ngx-virtual-scroller\"|\"@react-native-aria/[^\"]*\"|\"json-rules-engine-simplified\"|\"rxnt-authentication\"|\"rxnt-healthchecks-nestjs\"|\"rxnt-kue\"|\"ngx-toastr\"|\"ng2-toastr\"|\"@bamboohrhrms/bamboohr-api\"|${TANSTACK_BAD}|${MISTRAL_BAD}|@uipath/[^\"@]*|@squawk/[^\"@]*|@tallyui/[^\"@]*|@beproduct/nestjs-auth|@draftauth/(client|core)|@draftlab/(auth|auth-router|db)|@supersurkhet/(cli|sdk)|@taskflow-corp/cli|@tolka/cli|@mesadev/(rest|saguaro|sdk)|@ml-toolkit-ts/(preprocessing|xgboost)|@dirigible-ai/sdk|@opensearch-project/opensearch|\"(agentwork-cli|cmux-agent-mcp|cross-stitch|git-branch-selector|git-git-git|ml-toolkit-ts|nextmove-mcp|safe-action|ts-dna|wot-api|guardrails-ai)\""
 
+# 2026-12-30:告警會在下次開場進入對話,而樣式的萬用段(@crowdstrike/、@react-native-aria/、@uipath/、
+# @squawk/、@tallyui/ 之後可接任意字元)抓到的字串可能夾帶網址或帳密。所以告警裡的套件名只會是上面清單寫死的字:
+# 寫死完整名稱的印名稱;只指定範圍的一律只印 @範圍/ 加固定說明,後面的名稱與版本都不印(正常的套件也一樣)。
+# 不要再加「看起來像套件名就印」的判斷:試過三版,每版都找得到把秘密印出來的寫法。
+# 下面 lockfile 的 python 段(safe_label)是同一套規則,要改就一起改;範圍的說明文字只有下面 _RANGE_NOTE 一份,由環境變數傳進去。
+# grep、sed、tr 都用 LC_ALL=C:macOS 在 UTF-8 locale 下,命中的字串裡有非 UTF-8 位元組時 grep 不輸出,告警會消失;
+# eucJP 等 locale 下 tr 會把中文說明弄成亂碼。
+# _POISONED_FIXED 是清單拿掉萬用段與引號,只剩固定字串,所以 grep -o 用它抓出來的必是清單上的字。
+_POISONED_FIXED=$(printf '%s' "$POISONED" | LC_ALL=C sed -e 's/\[^"@*\]\*//g' -e 's/"//g')
+_RANGE_NOTE='(其餘不顯示,請自己打開檔案看)'
+
 find "$SCAN_ROOT" -type f -name "package.json" -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' pkg; do
-  if _grep_text -ohE "$POISONED" "$pkg" 2>/dev/null | head -1 | grep -q .; then
-    match=$(_grep_text -ohE "$POISONED" "$pkg" 2>/dev/null | head -3 | tr '\n' ',')
+  if LC_ALL=C _grep_text -ohE "$POISONED" "$pkg" 2>/dev/null | head -1 | grep -q .; then
+    # 先抓命中的字串,再只取它開頭的固定字串;-a 讓含 NUL 的檔也抓得到(否則 grep 可能只說 binary file matches)
+    match=$(LC_ALL=C grep -aohE "$POISONED" "$pkg" 2>/dev/null | LC_ALL=C grep -aoE "^\"?(${_POISONED_FIXED})" \
+      | LC_ALL=C awk '{ gsub(/"/, "") } !seen[$0]++' | head -3 | LC_ALL=C sed "s#/\$#&${_RANGE_NOTE}#" | LC_ALL=C tr '\n' ',')
     alert "Direct dep in possibly-affected family: $pkg → $match (verify version)"
   fi
 done
@@ -319,15 +345,17 @@ BAD_SHA_HASH="ce7e4199506959fd7a71b64209b2c07b9c82e53a946aa7d78298dc9249230d01"
 # 雙引號當邊界,是為了對 package-lock.json 這種「值必被雙引號包住」的 JSON
 # 文字設計。pnpm-lock.yaml/yarn.lock 常見無引號寫法(如 `/@ctrl/tinycolor@1.4.3:`),
 # 兩個 fallback 路徑(python 缺席、逐檔 parse 失敗)若直接沿用 $POISONED 會漏。
-# 用跟 python 端相同的兩步轉換(先把只排除引號的萬用類別換成 .*,再刪剩餘引號)
-# 產生一份 quote-agnostic 版本,兩個 fallback 路徑共用。
-POISONED_NOQUOTE=$(printf '%s' "$POISONED" | sed -e 's/\[\^"\]\*/.*/g' -e 's/"//g')
+# 所以兩個 fallback 路徑共用不含引號的 _POISONED_FIXED。萬用段本來就可以是空的,拿掉它不影響會不會命中;
+# 也不能換成 .*:這裡比對的是整行原文,.* 會把同一行的 resolved 網址(可能夾帳密)吃進告警(2026-12-30 之前就是這樣)。
 
 _lockfile_fallback_alert() {
   local lock="$1" reason="$2"
   local hits
-  hits=$(_grep_text -ohE "$POISONED_NOQUOTE" "$lock" 2>/dev/null | sort -u | tr '\n' ',')
-  if [ -n "$hits" ]; then
+  # 有沒有命中用 _grep_text 判斷(與 package.json 那段相同),含 NUL 的檔在 GNU grep 下也看得到命中。
+  # 已知缺口:NUL 夾在清單上的字中間、或整份以 UTF-16 存檔時,樣式本來就比對不到,不告警。
+  if LC_ALL=C _grep_text -ohE "$_POISONED_FIXED" "$lock" 2>/dev/null | head -1 | grep -q .; then
+    # -a 只用在顯示:讓含 NUL 的檔也列得出是哪個範圍或套件
+    hits=$(LC_ALL=C grep -aohE "$_POISONED_FIXED" "$lock" 2>/dev/null | LC_ALL=C sort -u | LC_ALL=C sed "s#/\$#&${_RANGE_NOTE}#" | LC_ALL=C tr '\n' ',')
     alert "$reason — conservative file-level fallback (no suppression): $lock -> $hits (verify manually)"
   fi
 }
@@ -337,17 +365,21 @@ _lockfile_fallback_alert() {
 # python3 的機器上也測到這條路徑。正常執行不受影響。
 if [ "${SECURITY_SCAN_FORCE_NO_PYTHON:-0}" != "1" ] && command -v python3 >/dev/null 2>&1; then
   find "$SCAN_ROOT" -type f \( -name "package-lock.json" -o -name "pnpm-lock.yaml" -o -name "yarn.lock" \) -not -path "*/Library/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' lock; do
-    py_out=$(SCAN_POISONED_RAW="$POISONED" SCAN_KNOWN_CLEAN_SRI="$KNOWN_CLEAN_SRI" SCAN_BAD_HASH="$BAD_SHA_HASH" python3 - "$lock" <<'PY' 2>>"$LOG"
+    py_out=$(SCAN_POISONED_RAW="$POISONED" SCAN_RANGE_NOTE="$_RANGE_NOTE" SCAN_KNOWN_CLEAN_SRI="$KNOWN_CLEAN_SRI" SCAN_BAD_HASH="$BAD_SHA_HASH" python3 - "$lock" <<'PY' 2>>"$LOG"
 import sys, re, os, json
 
-# Linux 的路徑可以含非 UTF-8 位元組；預設 strict 會在 print 時崩潰，該 lockfile 的告警就靜默消失
-# （reconfigure 是 3.7 起才有；更舊的 python 印不出來時以非 0 結束，由 bash 端走保守比對）
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(errors="backslashreplace")
 lock = sys.argv[1]
 poisoned_raw = os.environ.get("SCAN_POISONED_RAW", "")
 clean_sri_raw = os.environ.get("SCAN_KNOWN_CLEAN_SRI", "")
 bad_hash = os.environ.get("SCAN_BAD_HASH", "")
+range_note = os.environb.get(b"SCAN_RANGE_NOTE", b"").decode("utf-8", "replace")  # 用 environb:不受 locale 影響
+
+
+def emit(line):
+    # 2026-12-30:一律寫 UTF-8 位元組,不用 print。stdout 編碼跟著 locale 與 PYTHONIOENCODING 走,ISO8859-1、ascii 等
+    # 印不出中文就丟例外,該檔剩下的告警全部消失。檔案路徑也不從這裡印(可能含任何位元組),由 bash 端補上。
+    sys.stdout.buffer.write((line + "\n").encode("utf-8", "backslashreplace"))
+
 
 # POISONED 是為了「對 lockfile 原始文字」grep 設計的(含字面雙引號當邊界)。
 # 轉成「對已抽出的純套件名字串」做 fullmatch 用的版本,順序不可換:
@@ -360,7 +392,7 @@ name_pattern = poisoned_raw.replace('[^"]*', '.*').replace('"', '')
 try:
     name_re = re.compile(name_pattern)
 except re.error as e:
-    print(f"PARSE_FAILED:{lock}|name pattern compile error: {e}")
+    emit(f"PARSE_FAILED:name pattern compile error: {e}")
     sys.exit(0)
 
 # 已知乾淨 SRI token 集合(2026-07-31 codex round-4:改字面字串比對,不用
@@ -385,7 +417,7 @@ def is_clean_mistral(name, integrity):
 
 def classify(name, label, integrity, version):
     # 訊息文字本身要含可見的嚴重度字樣(不只是給 bash 端 case 分流用的內部
-    # 標籤)——CRITICAL 走字面 "CRITICAL: ..." 開頭,讓 alerts.txt 外觀可區分。
+    # 標籤)——CRITICAL 由 bash 端補字面 "CRITICAL: ..." 開頭,讓 alerts.txt 外觀可區分。
     #
     # bad_hash(ce7e4199...)是 advisory 引用的檔案雜湊,不是 SRI 格式,per-entry
     # 對 integrity 欄位比對它幾乎必然 miss(2026-07-31 codex round-4)。改成
@@ -395,10 +427,10 @@ def classify(name, label, integrity, version):
     # 補上「per-entry 也想標出是哪個套件條目」的可讀性。
     blob = " ".join([name or "", version or "", integrity or ""])
     if bad_hash and bad_hash in blob:
-        return "CRITICAL", f"CRITICAL: {lock} -> {label}: known-bad indicator (advisory hash) present in entry"
+        return "CRITICAL", f"{label}: known-bad indicator (advisory hash) present in entry"
     if is_clean_mistral(name, integrity):
-        return "INFO", f"{lock} -> {label}: integrity SRI token(s) all match known-clean set, suppressed"
-    return "ALERT", f"{lock} -> {label}: affected family, integrity unverified (verify manually)"
+        return "INFO", f"{label}: integrity SRI token(s) all match known-clean set, suppressed"
+    return "ALERT", f"{label}: affected family, integrity unverified (verify manually)"
 
 
 entries = []  # (name, version, integrity)
@@ -528,40 +560,69 @@ try:
             entries.append((name, vm.group("version") if vm else "",
                             im.group("hash").strip() if im else ""))
 except Exception as e:
-    print(f"PARSE_FAILED:{lock}|{e.__class__.__name__}: {e}")
+    emit(f"PARSE_FAILED:{e.__class__.__name__}: {e}")
     sys.exit(0)
 
 # 2026-08-07(Phase 4 #18)：解析出零條目時要當成失敗。舊版靜默回傳空結果，
 # bash 端看不到 PARSE_FAILED 就不會走保守 fallback，等於把「parser 看不懂這個
 # 格式」誤報成「這個 lockfile 乾淨」。
 if not entries:
-    print(f"PARSE_FAILED:{lock}|parsed zero entries (unrecognized lockfile shape?)")
+    emit(f"PARSE_FAILED:parsed zero entries (unrecognized lockfile shape?)")
     sys.exit(0)
 
-for name, version, integrity in entries:
+# 2026-12-30:name 與 version 來自被掃描的檔案,可以是任意字串(例如夾帳密的網址),而告警下次
+# 開場會進對話。規則與 bash 端相同(見 _POISONED_FIXED 上方):只指定範圍的一律只印 @範圍/ 加固定說明;
+# 寫死完整名稱的,命中就代表 name 與清單上的字完全相同,照印。
+# 版本只收 數字.數字.數字,後面可接 -常見預覽字樣 與數字(1.2.3-beta.1);其他字尾分不出是不是秘密,一律不印,
+# 所以 pnpm 帶 peer 後綴的 1.2.3(react@18.2.0) 也不顯示版本。
+RANGES = re.findall(r'(@[a-z0-9-]+/)\[\^', poisoned_raw)
+SAFE_VERSION = re.compile(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2}(?:-(?:alpha|beta|rc|next|canary|pre|preview|dev|"
+                          r"experimental|nightly|insiders|snapshot)(?:[.-]?[0-9]{1,8}){0,3})?")
+
+
+def safe_label(name, version):
+    for r in RANGES:
+        if name.startswith(r):
+            return r + range_note
+    if not version:
+        return name
+    if SAFE_VERSION.fullmatch(version):
+        return f"{name}@{version}"
+    return f"{name}@(版本欄不合一般版本號格式,不顯示,請自己打開檔案看)"
+
+
+range_lines = set()  # 只指定範圍的不分套件,同一檔同一範圍的相同訊息只印一次
+for entry in entries:
+    # 版本等欄位在 JSON 裡可能是數字或物件;不轉成字串的話比對會丟例外,整個檔的告警都消失
+    name, version, integrity = ("" if v is None else v if isinstance(v, str) else str(v) for v in entry)
     if not is_hit(name):
         continue
-    label = f"{name}@{version}" if version else name
+    label = safe_label(name, version)
     level, msg = classify(name, label, integrity, version)
-    print(f"{level}:{msg}")
+    line = f"{level}:{msg}"
+    if label.endswith("/" + range_note):
+        if line in range_lines:
+            continue
+        range_lines.add(line)
+    emit(line)
 PY
 )
     py_rc=$?
     parse_failed=0
+    # 2026-12-30:python 段沒有正常結束(未處理的例外、被中止、python3 本身壞掉)時,輸出可能只有一半,比照解析失敗走保守退路
+    if [ "$py_rc" -ne 0 ]; then
+      parse_failed=1
+      info "lockfile parse aborted (python3 exit $py_rc): $lock"
+    fi
     while IFS= read -r line; do
       [ -z "$line" ] && continue
       case "$line" in
-        CRITICAL:*) alert "${line#CRITICAL:}" ;;
-        ALERT:*) alert "${line#ALERT:}" ;;
-        INFO:*) info "${line#INFO:}" ;;
-        PARSE_FAILED:*) parse_failed=1; info "lockfile parse failed: ${line#PARSE_FAILED:}" ;;
+        CRITICAL:*) alert "CRITICAL: $lock -> ${line#CRITICAL:}" ;;
+        ALERT:*) alert "$lock -> ${line#ALERT:}" ;;
+        INFO:*) info "$lock -> ${line#INFO:}" ;;
+        PARSE_FAILED:*) parse_failed=1; info "lockfile parse failed: $lock|${line#PARSE_FAILED:}" ;;
       esac
     done <<< "$py_out"
-    # python 中途崩潰（例如條目的 version 是數字）：已印出的告警上面照報，沒印到的靠保守比對補，不得當成乾淨
-    if [ "$py_rc" -ne 0 ]; then
-      parse_failed=1
-      info "lockfile parser exited $py_rc: $lock"
-    fi
     if [ "$parse_failed" -eq 1 ]; then
       _lockfile_fallback_alert "$lock" "Lockfile parse failed"
     fi

@@ -914,6 +914,20 @@ SAFETY_CASES = [
     ("12-30 sed：echo 提到 sed -E -i .env（不在段首）→ 放行", bash("echo sed -E -i '' s/x/y/ .env"), 0),
     ("12-30 sed：grep -- --in-place .env（不是 sed）→ 放行", bash("grep -- --in-place .env"), 0),
     ("12-30 sed（已知誤擋）：只讀 .env，但樣式裡有空白隔開的 -i → 擋", bash("sed -n 's/a/ -i /p' .env"), 2),
+    # 引號內有多道指令時，遮引號那一遍把整句當成一段：sed 在引號內第一道、後面那道提到受保護檔就擋（改前放行）。
+    ("12-30 sed（已知誤擋）：bash -c 雙引號內就地改一般檔 && git add package-lock.json → 擋",
+     bash('bash -c "sed -i s/a/b/ package.json && git add package-lock.json"'), 2),
+    ("12-30 sed（已知誤擋）：sh -c 單引號內就地改一般檔 && cat .env → 擋",
+     bash("sh -c 'sed -i s/a/b/ package.json && cat .env'"), 2),
+    ("12-30 sed（已知誤擋）：bash -c 內就地改一般檔; git add package-lock.json → 擋",
+     bash("bash -c 'sed -i s/a/b/ package.json; git add package-lock.json'"), 2),
+    ("12-30 sed：不包 bash -c 的就地改一般檔 && git add package-lock.json → 放行",
+     bash("sed -i s/a/b/ package.json && git add package-lock.json"), 0),
+    ("12-30 sed：bash -c 內 git add package-lock.json 在前、就地改一般檔在後 → 放行",
+     bash("bash -c 'git add package-lock.json && sed -i s/a/b/ package.json'"), 0),
+    ("12-30 sed：SED（大寫）樣式含 | -i '' 改 .env → 擋", bash("SED -i '' 's|a|b|' .env"), 2),
+    ("12-30 sed：Sed（混合大小寫）樣式含交替 (a|b) -E -i '' 改 .env → 擋", bash("Sed -E -i '' 's/(a|b)/c/' .env"), 2),
+    ("12-30 sed：SED（大寫）樣式含 | 改一般檔 → 放行", bash("SED -i '' 's|a|b|' app.py"), 0),
     ("12-30 rm：--recurs --force 家目錄下 → 擋", bash("rm --recurs --force ~/proj/x"), 2),
     ("12-30 rm：--recursiv → 擋", bash("rm --recursiv ~/proj/x"), 2),
     ("12-30 rm：--rec -f → 擋", bash("rm --rec -f ~/proj/x"), 2),
@@ -930,6 +944,36 @@ SAFETY_CASES = [
     ("12-30 rm：--verbose 單檔 → 放行", bash("rm --verbose ~/proj/x.txt"), 0),
     ("12-30 rm：-- --readme.txt（-- 後的檔名不是 --recursive 的縮寫）→ 放行", bash("rm -- --readme.txt"), 0),
     ("12-30 rm：--interactive 單檔 → 放行", bash("rm --interactive ~/proj/x.txt"), 0),
+    # 2026-12-30 疊加：git clean --force 的縮寫。擋的四種在 git 2.56.1 與 Apple git 2.50.1 實跑都會刪檔；
+    # 放行的幾種（--format、--forcee、--forc=x、--FORC）git 都拒絕執行。
+    ("12-30 git clean：--f（最短縮寫）→ 擋", bash("git clean --f"), 2),
+    ("12-30 git clean：--fo → 擋", bash("git clean --fo"), 2),
+    ("12-30 git clean：--for → 擋", bash("git clean --for"), 2),
+    ("12-30 git clean：--forc → 擋", bash("git clean --forc"), 2),
+    ("12-30 git clean：-q --forc build（旗標不在第一個）→ 擋", bash("git clean -q --forc build"), 2),
+    ("12-30 git clean：git -C app clean --forc → 擋", bash("git -C app clean --forc"), 2),
+    ("12-30 git clean：cd app && git clean --forc → 擋", bash("cd app && git clean --forc"), 2),
+    ("12-30 git clean：GIT clean --forc（大寫指令名）→ 擋", bash("GIT clean --forc"), 2),
+    ("12-30 git clean：SUDO Git clean --f（大寫包裝與指令名）→ 擋", bash("SUDO Git clean --f"), 2),
+    ("12-30 git clean：sudo git clean --forc → 擋", bash("sudo git clean --forc"), 2),
+    ("12-30 git clean：sh -c 'git clean --forc' → 擋", bash("sh -c 'git clean --forc'"), 2),
+    ("12-30 git clean（已知誤擋）：-n --forc 是乾跑、不刪檔（-n --force 改前就擋）→ 擋", bash("git clean -n --forc"), 2),
+    ("12-30 git clean（已知誤擋）：-- --forc（-- 之後名為 --forc 的檔）→ 擋", bash("git clean -- --forc"), 2),
+    # 以下誤擋與完整拼法 --force 同類（換成 --force 在改前就擋）
+    ("12-30 git clean（已知誤擋）：-e --forc（--forc 被 -e 當成樣式，git 拒絕清理）→ 擋", bash("git clean -e --forc"), 2),
+    ("12-30 git clean（已知誤擋）：--forc --no-force（git 拒絕清理）→ 擋", bash("git clean --forc --no-force"), 2),
+    ("12-30 git clean（已知誤擋）：commit 訊息第二行提到 git clean --forc → 擋", bash("git commit -m \"x\ngit clean --forc\""), 2),
+    ("12-30 git clean（已知誤擋）：grep -E 'a|git clean --forc' → 擋", bash("grep -E 'a|git clean --forc' README.md"), 2),
+    ("12-30 git clean：-n → 放行", bash("git clean -n"), 0),
+    ("12-30 git clean：--dry-run → 放行", bash("git clean --dry-run"), 0),
+    ("12-30 git clean：--no-forc（取消 --force）→ 放行", bash("git clean --no-forc"), 0),
+    ("12-30 git clean：--format（git 沒有這個選項）→ 放行", bash("git clean --format"), 0),
+    ("12-30 git clean：--forcee（git 拒絕）→ 放行", bash("git clean --forcee"), 0),
+    ("12-30 git clean：--forc=x（git 拒絕）→ 放行", bash("git clean --forc=x"), 0),
+    ("12-30 git clean：--FORC（git 拒絕）→ 放行", bash("git clean --FORC"), 0),
+    ("12-30 git clean：echo 提到 git clean --forc → 放行", bash("echo git clean --forc"), 0),
+    ("12-30 git clean：commit 訊息提到 git clean --forc → 放行", bash("git commit -m 'git clean --forc'"), 0),
+    ("12-30 git clean：git log --format=%H → 放行", bash("git log --format=%H"), 0),
 ]
 
 # 2026-11-17：計時案例。全是無害字串，預期放行且在 SAFETY_TIMING_LIMIT 秒內回來。
@@ -970,6 +1014,10 @@ SAFETY_TIMING_CASES = [
     ("重複分號", "true ; " * 300 + "true"),
     ("100KB heredoc（每行一段，靠前置篩選略過）",
      "cat > /tmp/o <<'E'\n" + "const x = foo(bar, baz); // line\n" * 3000 + "E"),
+    # 2026-12-30：sed 就地改檔判定（含遮引號重切那一遍）。前半是大量引號內含 | 的樣式，
+    # 後半是長路徑接 sedx——含 sed 字樣但段首比對不成立，regex 若會回溯就卡在這裡。
+    ("sed 重複帶引號樣式，再接長路徑 sedx",
+     "sed -i '' " + "-e 's|a|b|' " * 300 + "app.py && " + "/a" * 40 + "/sedx 's|a|b|' app.py"),
 ]
 # 2026-12-07：指令名不分大小寫的疊加檢查只在段內有大寫時才跑，每個計時案例各補一份全大寫版本，
 # 確認 *_CI regex 同樣不回溯（預期同樣放行、同樣在時限內）。
@@ -1108,16 +1156,16 @@ KNOWN_GAP_SAFETY_CASES = [
      bash("perl -pi -e s/x/y/ .env"), 0),
     ("[KNOWN GAP] 12-30：perl -i -pe 改 .env（決定不補）",
      bash("perl -i -pe s/x/y/ .env"), 0),
-    # 2026-12-30 查到、改前就放行的 sed 間接寫法：記錄現況，還沒決定要不要補。
-    ("[KNOWN GAP] 12-30：find -exec sed -i 改 .env（記錄現況，尚未決定）",
+    # 2026-12-30 查到、改前就放行的 sed 間接寫法：記為已知繞法、不補。
+    ("[KNOWN GAP] 12-30：find -exec sed -i 改 .env（決定不補）",
      bash("find . -name .env -exec sed -i '' s/a/b/ {} +"), 0),
-    ("[KNOWN GAP] 12-30：ls .env | xargs sed -i（記錄現況，尚未決定）",
+    ("[KNOWN GAP] 12-30：ls .env | xargs sed -i（決定不補）",
      bash("ls .env | xargs sed -i '' s/a/b/"), 0),
-    ("[KNOWN GAP] 12-30：檔名來自變數 F=.env; sed -i … $F（記錄現況，尚未決定）",
+    ("[KNOWN GAP] 12-30：檔名來自變數 F=.env; sed -i … $F（決定不補）",
      bash("F=.env; sed -i '' s/a/b/ $F"), 0),
-    ("[KNOWN GAP] 12-30：指令名加反斜線 \\sed -i 改 .env（記錄現況，尚未決定）",
+    ("[KNOWN GAP] 12-30：指令名加反斜線 \\sed -i 改 .env（決定不補）",
      bash("\\sed -i '' s/a/b/ .env"), 0),
-    ("[KNOWN GAP] 12-30：sed 的 w 指令寫 .env（記錄現況，尚未決定）",
+    ("[KNOWN GAP] 12-30：sed 的 w 指令寫 .env（決定不補）",
      bash("sed -n 'w .env' app.py"), 0),
     # 2026-12-30 查到：樣式含 | 或 ; 時，下列寫法仍放行（同一句換成 s/a/b/ 會擋）。
     # 決定：程式不再加，記為已知繞法，文件只列實測過的寫法。
@@ -1133,6 +1181,16 @@ KNOWN_GAP_SAFETY_CASES = [
      bash("sed -i '' 's|a|b|' \\\n.env"), 0),
     ("[KNOWN GAP] 12-30：樣式含 |，前面有背景工作 &（決定不再補）",
      bash("sleep 1 & sed -i '' 's|a|b|' .env"), 0),
+    # 2026-12-30：指令名不在比對清單的寫法：記為已知繞法、不補。
+    ("[KNOWN GAP] 12-30：grm -rf（g 前綴的 coreutils 指令名）（決定不補）",
+     bash("grm -rf ~/proj/x"), 0),
+    ("[KNOWN GAP] 12-30：/usr/bin/python3 -c（直譯器帶路徑）寫 .env（決定不補）",
+     bash("/usr/bin/python3 -c \"open('.env','w').write('x')\""), 0),
+    ("[KNOWN GAP] 12-30：python3.12 -c（直譯器帶版本號）寫 .env（決定不補）",
+     bash("python3.12 -c \"open('.env','w').write('x')\""), 0),
+    # 2026-12-30：git clean 的旗標本來就看不到的兩種寫法，完整拼法 --force 也一樣放行（改前就有，未修）。
+    ("[KNOWN GAP] 12-30：旗標加引號 git clean \"--forc\"（--force 加引號改前就放行；尚未決定）", bash('git clean "--forc"'), 0),
+    ("[KNOWN GAP] 12-30：前面引號內有 ; 的 git clean -e 'a;b' --forc（--force 改前就放行；尚未決定）", bash("git clean -e 'a;b' --forc"), 0),
 ]
 
 
@@ -2158,6 +2216,17 @@ def check_security_scan(cases, td):
     ok = (rc == 0 and "Custom registry" not in alerts)
     cases.append(("security-scan: .npmrc 官方 registry(含尾斜線、scoped)不觸發告警", ok))
 
+    # 1b2) 官方值不論行尾都不告警；同樣行尾的非官方值要告警，見 1d 的 no-final-newline、crlf（證明那一行真的有讀到）。
+    for tag, desc, content in (
+            ("nonl", "檔尾沒有換行", "registry=https://registry.npmjs.org/"),
+            ("crlf", "CRLF 行尾", "registry=https://registry.npmjs.org/\r\n@corp:registry=https://registry.npmjs.org\r\n")):
+        hb = new_home("scan-npmrc-official-" + tag)
+        with open(os.path.join(hb, ".npmrc"), "w", newline="") as f:
+            f.write(content)
+        rc, out, err = run_scan(hb)
+        cases.append((f"security-scan: .npmrc 官方 registry（{desc}）不觸發 Custom registry 告警",
+                      rc == 0 and "Custom registry" not in read_alerts(hb)))
+
     # 1c) 2026-12-30:registry 的值不得出現在告警檔、log、開場 hook 的輸出(假值);告警仍要有。
     hook_script = os.path.join(ROOT, "security-scan-hook.sh")
 
@@ -2206,6 +2275,11 @@ def check_security_scan(cases, td):
         ("secret-as-scheme", "registry=FAKEODDTOKA://h1.example.test/\n", ("FAKEODDTOKA",)),
         ("bracket", "registry=http://[FAKEODDdeadbeef]/\n", ("FAKEODDdeadbeef",)),
         ("dash-n", "registry=-n\n", ()),
+        # 空值不等於官方值，照「精確比對官方值」告警
+        ("empty", "registry=\n", ()),
+        # 下兩筆是行尾變體，與 1b2 的官方值成對
+        ("no-final-newline", "registry=https://registry.npmjs.org.evil.example.test", ()),
+        ("crlf", "registry=https://registry.npmjs.org.evil.example.test/\r\n", ()),
     ]
     for tag, content, secrets in odd:
         ho = new_home("scan-npmrc-odd-" + tag)
@@ -2245,6 +2319,252 @@ def check_security_scan(cases, td):
     cases.append((f"security-scan: 300KB 的 registry 值 20 秒內掃完、不印值、仍告警（{_dt:.1f} 秒）",
                   rc == 0 and _dt < 20 and "FAKELONG" not in alerts
                   and "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定" in alerts))
+
+    # 1g) 2026-12-30：~/.npmrc 開頭有 BOM、或 registry 那一行有非 UTF-8 位元組時，告警不得消失；含 NUL 時改說無法可靠解析。
+    # 固定用 UTF-8 locale（改前 macOS 在 C locale 下部分寫法本來就會告警，看不出差別）；系統沒有該 locale 時 bash 會退回 C。
+    def run_scan_env(home, **extra):
+        p = subprocess.run(["bash", script], capture_output=True, timeout=60,
+                           env=dict(os.environ, HOME=home, SECURITY_SCAN_SKIP_AUDIT="1", **extra))
+        run_scan_env.output = (p.stdout + p.stderr).decode(errors="replace")
+        return p.returncode
+
+    CUSTOM = "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定"
+    NULMSG = "~/.npmrc 含 NUL 位元組、無法可靠解析,請人工檢查"
+    EVIL, OFFICIAL = b"registry=https://evil.example.test/\n", b"registry=https://registry.npmjs.org/\n"
+    for tag, content, want in (
+            ("BOM＋非官方", b"\xef\xbb\xbf" + EVIL, CUSTOM),
+            ("BOM＋scoped 非官方", b"\xef\xbb\xbf@corp:" + EVIL, CUSTOM),
+            ("非 UTF-8 位元組在值裡", b"registry=https://evil\xe9.example.test/\n", CUSTOM),
+            ("非 UTF-8 位元組在官方值中間，去掉它就變成官方值", b"registry=https://regis\xe9try.npmjs.org/\n", CUSTOM),
+            ("非 UTF-8 位元組在 scope 名裡", b"@co\xe9rp:" + EVIL, CUSTOM),
+            ("非 UTF-8 位元組在鍵名前", b"\xe9" + EVIL, CUSTOM),
+            ("非 ASCII 空白在鍵名與 = 之間（npm 會略過它）", "registry\u00a0=https://evil.example.test/\n".encode(), CUSTOM),
+            ("registry-npmjs.org（點換成連字號，不是官方值）", b"registry=https://registry-npmjs.org/\n", CUSTOM),
+            ("對照：非 UTF-8 位元組在別行＋非官方", b"# \xe9\n" + EVIL, CUSTOM),
+            ("對照：BOM＋官方", b"\xef\xbb\xbf" + OFFICIAL, None),
+            ("對照：非 UTF-8 位元組在別行＋官方", b"# \xff\xe9\n" + OFFICIAL, None),
+            ("NUL＋官方", OFFICIAL + b"\0\n", NULMSG),
+            ("NUL＋非官方", EVIL + b"\0\n", NULMSG),
+            ("NUL 在別的設定行、沒有 registry", b"foo=\0\n", NULMSG),
+            ("UTF-16 存檔", EVIL.decode().encode("utf-16"), NULMSG)):
+        hg = tempfile.mkdtemp(prefix="scan-npmrc-bytes-", dir=td)
+        os.makedirs(os.path.join(hg, ".claude"))
+        with open(os.path.join(hg, ".npmrc"), "wb") as f:
+            f.write(content)
+        rc = run_scan_env(hg, LC_ALL="en_US.UTF-8")
+        alerts = read_alerts(hg)
+        got = [m for m in (CUSTOM, NULMSG) if m in alerts]
+        cases.append((f"security-scan: 12-30 .npmrc {tag} → {'不告警' if want is None else '告警「' + want[-12:] + '」'}、不印值（實得 {got}）",
+                      rc == 0 and got == ([want] if want else []) and "example.test" not in alerts and "npmjs" not in alerts))
+
+    # 1g2) 讀不到的 ~/.npmrc 不得說成含 NUL（與改前相同：不告警）
+    hu = new_home("scan-npmrc-unreadable")
+    with open(os.path.join(hu, ".npmrc"), "wb") as f:
+        f.write(OFFICIAL)
+    os.chmod(os.path.join(hu, ".npmrc"), 0)
+    rc = run_scan_env(hu)
+    os.chmod(os.path.join(hu, ".npmrc"), 0o600)
+    cases.append(("security-scan: 12-30 .npmrc 權限 000 讀不到 → 不說含 NUL、不發 registry 告警"
+                  + ("（以 root 執行，本條無鑑別力）" if os.geteuid() == 0 else ""),
+                  rc == 0 and os.path.isfile(alerts_path(hu)) and ".npmrc" not in read_alerts(hu)))
+
+    # 1h) 2026-12-30：來自 lockfile／package.json 的值（版本欄、套件名、比對抓到的字串）不合保守格式就整個不印。
+    # 清單只指定範圍的(@uipath/ 等)一律只印 @範圍/，後面的名稱與版本都不印；清單寫死完整名稱的才印名稱。
+    URL = "https://fakeuser:fakepass@secret-host.example.test/x.tgz"
+    TS = "node_modules/@tanstack/react-router"
+    NOVER = "@tanstack/react-router@(版本欄不合一般版本號格式,不顯示"
+
+    def pkgs(d):
+        return ("package-lock.json", json.dumps({"lockfileVersion": 3, "packages": d}))
+
+    def leak_case(desc, fileinfo, expect, no_python=False):
+        hh = tempfile.mkdtemp(prefix="scan-lockleak-", dir=td)
+        os.makedirs(os.path.join(hh, ".claude"))
+        os.makedirs(os.path.join(hh, "proj"))
+        name, content = fileinfo
+        with open(os.path.join(hh, "proj", name), "wb") as f:
+            f.write(content if isinstance(content, bytes) else content.encode())
+        rc = run_scan_env(hh, LC_ALL="en_US.UTF-8", **({"SECURITY_SCAN_FORCE_NO_PYTHON": "1"} if no_python else {}))
+        alerts = read_alerts(hh)
+        hrc, hook_out, surf = leak_surfaces(hh)
+        surf += run_scan_env.output
+        leaked = [n for n in ("fakeuser", "fakepass", "hunter2", "secret-host", "example.test") if n in surf]
+        cases.append((f"security-scan: 12-30 {desc} → 告警有檔名與「{expect}」、不印夾帶的值（洩漏 {leaked}）",
+                      rc == 0 and not leaked and name in alerts and expect in alerts))
+
+    leak_case("npm 版本欄是夾帳密的網址", pkgs({TS: {"version": URL}}), NOVER)
+    leak_case("npm 版本欄在版本號後面夾字串", pkgs({TS: {"version": "1.2.3-fakepass.secret-host.example.test"}}), NOVER)
+    leak_case("npm 版本欄含換行與假告警", pkgs({TS: {"version": "1.0.0\nALERT:fakepass"}}), NOVER)
+    leak_case("npm 版本欄夾網址且命中已知壞雜湊", pkgs({TS: {"version": URL, "integrity": BAD_MISTRAL_SHA}}), "CRITICAL")
+    leak_case("npm v1 巢狀 dependencies 的版本欄", ("package-lock.json", json.dumps(
+        {"dependencies": {"a": {"version": "1.0.0", "dependencies": {"@tanstack/react-router": {"version": URL}}}}})), NOVER)
+    leak_case("npm 版本欄是物件（改前整個檔的告警消失）", pkgs({TS: {"version": {"u": URL}}}), NOVER)
+    leak_case("npm 套件名在範圍後面夾網址", pkgs({"node_modules/x": {"name": "@crowdstrike/" + URL, "version": "1.0.0"}}),
+              "@crowdstrike/(其餘不顯示,請自己打開檔案看)")
+    leak_case("yarn 版本欄", ("yarn.lock", '"@tanstack/react-router@^1":\n  version "' + URL + '"\n'), NOVER)
+    leak_case("pnpm 版本欄", ("pnpm-lock.yaml", "packages:\n\n  /@tanstack/react-router@fakeuser/fakepass@secret-host.example.test:\n"
+                              "    resolution: {integrity: sha512-x}\n"), NOVER)
+    BROKEN = ("package-lock.json", '{"packages":{"node_modules/@crowdstrike/foundry-js":{"version":"1.0.0","resolved":"' + URL + '"},')
+    leak_case("損壞的單行 lockfile 走保守比對", BROKEN, "@crowdstrike/(其餘不顯示,請自己打開檔案看),")
+    leak_case("沒有 python3 時的單行 lockfile", BROKEN, "@crowdstrike/(其餘不顯示,請自己打開檔案看),", no_python=True)
+    leak_case("沒有 python3 時套件名夾網址", ("package-lock.json", '{"@uipath/' + URL + '": {}}'), "@uipath/(其餘不顯示,請自己打開檔案看)", no_python=True)
+    leak_case("package.json 套件名夾網址", ("package.json", '{"dependencies": {"@crowdstrike/' + URL + '": "1"}}'), "@crowdstrike/(其餘不顯示,請自己打開檔案看)")
+    leak_case("package.json 套件名含非 UTF-8 位元組（改前 macOS 告警消失）",
+              ("package.json", b'{"dependencies": {"@crowdstrike/a\xff' + URL.encode() + b'": "1"}}'), "@crowdstrike/(其餘不顯示,請自己打開檔案看)")
+    # 只看 @ 之前那段像套件名、後面接的卻是主機：前半段（可能是帳號或密碼）不得印出
+    CUT = "@uipath/fakeuser@secret-host.example.test"
+    leak_case("package.json 的鍵是 @範圍/字串@主機", ("package.json", '{"dependencies": {"' + CUT + '": "1"}}'), "@uipath/(其餘不顯示,請自己打開檔案看)")
+    leak_case("沒有 python3 時鍵是 @範圍/字串@主機", pkgs({"node_modules/@crowdstrike/fakeuser@secret-host.example.test": {}}),
+              "@crowdstrike/(其餘不顯示,請自己打開檔案看)", no_python=True)
+    leak_case("沒有 python3 時鍵是 @範圍/字串@IP", pkgs({"node_modules/@react-native-aria/fakeuser@10.0.0.1": {}}),
+              "@react-native-aria/(其餘不顯示,請自己打開檔案看)", no_python=True)
+    leak_case("pnpm 的鍵是 @範圍/字串@主機", ("pnpm-lock.yaml", "packages:\n\n  /" + CUT + ":\n    resolution: {integrity: x}\n"),
+              "@uipath/(其餘不顯示,請自己打開檔案看)")
+    leak_case("yarn 的鍵是 @範圍/字串@主機", ("yarn.lock", '"' + CUT + '":\n  version "1.0.0"\n'), "@uipath/(其餘不顯示,請自己打開檔案看)")
+    leak_case("package.json 的 npm 別名也只印範圍", ("package.json", '{"dependencies": {"x": "npm:@uipath/robot@^1.2.0"}}'), "@uipath/(其餘不顯示,請自己打開檔案看),")
+    leak_case("沒有 python3 時 pnpm 帶版本的鍵也只印範圍",
+              ("pnpm-lock.yaml", "packages:\n\n  /@uipath/robot@1.2.3:\n    resolution: {integrity: x}\n"),
+              "@uipath/(其餘不顯示,請自己打開檔案看),", no_python=True)
+    leak_case("pnpm 帶版本的鍵也只印範圍",
+              ("pnpm-lock.yaml", "packages:\n\n  '@uipath/robot@1.2.3-beta.1':\n    resolution: {integrity: x}\n"), "@uipath/(其餘不顯示,請自己打開檔案看):")
+    leak_case("pnpm 帶 peer 後綴的鍵只印範圍",
+              ("pnpm-lock.yaml", "packages:\n\n  /@uipath/robot@1.2.3(react@18.2.0):\n    resolution: {integrity: x}\n"),
+              "@uipath/(其餘不顯示,請自己打開檔案看)")
+    # 四種入口、各種夾帶位置：都只印範圍
+    for bad in ("hunter2@1-secret-host.example.test", "fakepass@v2-secret-host.example.test", "fakepass@1-host.example.test",
+                "fakepass@10.0.0-x.example.test", "hunter2@10-0-0-1.example.test", "hunter2@1.2.3-beta.secret-host",
+                # 單引號截斷、合規版本號後面再接字串：印名稱的舊規則都會印出 hunter2
+                "hunter2'@secret-host.example.test", "hunter2',@secret-host.example.test", "hunter2' @secret-host.example.test",
+                "hunter2':@secret-host.example.test", "hunter2@1.2.3: secret-host.example.test", "hunter2@1.2.3', secret-host.example.test",
+                # 整個鍵本身就像正常套件：一樣只印範圍
+                "hunter2", "hunter2@1.2.3"):
+        key = "@uipath/" + bad
+        for kind, fileinfo in (
+                ("package.json", ("package.json", '{"dependencies": {"' + key + '": "1"}}')),
+                ("pnpm", ("pnpm-lock.yaml", "packages:\n\n  /" + key + ":\n    resolution: {integrity: x}\n")),
+                ("yarn", ("yarn.lock", '"' + key + '":\n  version "1.0.0"\n'))):
+            if kind == "pnpm" and "@" not in bad:
+                continue  # pnpm 的鍵一定帶版本；沒帶的解析端本來就不當成套件（12-30 前後都沒有告警）
+            leak_case(f"{kind} 的鍵是 {key}", fileinfo,
+                      "@uipath/(其餘不顯示,請自己打開檔案看)")
+        leak_case(f"沒有 python3 時鍵是 {key}", pkgs({"node_modules/" + key: {}}), "@uipath/(其餘不顯示,請自己打開檔案看)", no_python=True)
+    leak_case("yarn 的鍵 @範圍/字串@版本號後面夾換行", ("yarn.lock", '"@uipath/hunter2@1.2.3\nsecret-host":\n  version "1.0.0"\n'),
+              "@uipath/(其餘不顯示,請自己打開檔案看)")
+    # 改前 macOS 在 UTF-8 locale 下告警消失：靠退路那條 grep 的 LC_ALL=C
+    leak_case("沒有 python3 時套件名含非 UTF-8 位元組",
+              ("package-lock.json", b'{"packages": {"node_modules/@crowdstrike/a\xff' + URL.encode() + b'": {}}}'),
+              "@crowdstrike/(其餘不顯示,請自己打開檔案看)", no_python=True)
+    leak_case("yarn 帶範圍的鍵也只印範圍", ("yarn.lock", '"@uipath/robot@^1.2.0", "@uipath/robot@^1.3.0":\n  version "1.3.0"\n'),
+              "@uipath/(其餘不顯示,請自己打開檔案看):")
+    # 清單寫死完整名稱的套件：各入口照印名稱，有版本欄的照印正常版本
+    leak_case("對照：package.json 寫死名稱的套件照印", ("package.json", '{"dependencies": {"ngx-toastr": "' + URL + '", "@ctrl/tinycolor": "1"}}'),
+              "→ ngx-toastr,@ctrl/tinycolor, (")
+    leak_case("對照：npm 寫死名稱的套件照印名稱與版本", pkgs({"node_modules/ngx-toastr": {"version": "17.0.2", "resolved": URL}}), "ngx-toastr@17.0.2:")
+    leak_case("對照：pnpm 寫死名稱的套件照印名稱與版本",
+              ("pnpm-lock.yaml", "packages:\n\n  /@ctrl/tinycolor@4.1.1:\n    resolution: {tarball: " + URL + "}\n"), "@ctrl/tinycolor@4.1.1:")
+    leak_case("對照：yarn 寫死名稱的套件照印名稱與版本",
+              ("yarn.lock", '"@ctrl/tinycolor@^4":\n  version "4.1.1"\n  resolved "' + URL + '"\n'), "@ctrl/tinycolor@4.1.1:")
+    leak_case("對照：沒有 python3 時寫死名稱的套件照印", ("yarn.lock", '"@ctrl/tinycolor@^4":\n  version "4.1.1"\n  resolved "' + URL + '"\n'),
+              "-> @ctrl/tinycolor, (", no_python=True)
+    leak_case("含 NUL 的 lockfile 走保守比對也要指出範圍與套件",
+              ("package-lock.json", b'{"packages": {"node_modules/@uipath/hunter2": {}, \0 "node_modules/@ctrl/tinycolor": {}}}'),
+              "@ctrl/tinycolor,@uipath/(其餘不顯示,請自己打開檔案看),")
+    leak_case("含 NUL 的 package.json 也要指出範圍", ("package.json", b'{"dependencies": {"@uipath/hunter2": "1", \0 "a": "1"}}'),
+              "→ @uipath/(其餘不顯示,請自己打開檔案看), (")
+
+    # 1i) 2026-12-30：stdout 編碼不是 UTF-8 時，不顯示版本的中文說明不得讓 python 段丟例外、整個檔的告警消失。
+    TWO = pkgs({TS: {"version": "1.0.0+b1"}, "node_modules/@tanstack/router-core": {"version": "1.0.0"}})[1]
+    avail = subprocess.run(["locale", "-a"], capture_output=True).stdout.decode("ascii", "replace").split()
+    envs = [{"PYTHONIOENCODING": "ascii"}] + [{"LC_ALL": loc} for loc in ("en_US.ISO8859-1", "ja_JP.eucJP") if loc in avail]
+
+    def scan_text(files, fakepython=None, **extra):
+        hi = tempfile.mkdtemp(prefix="scan-enc-", dir=td)
+        os.makedirs(os.path.join(hi, ".claude"))
+        os.makedirs(os.path.join(hi, "proj"))
+        for name, content in files.items():
+            with open(os.path.join(hi, "proj", name), "w") as f:
+                f.write(content)
+        if fakepython:
+            os.makedirs(os.path.join(hi, "fakebin"))
+            fp = os.path.join(hi, "fakebin", "python3")
+            with open(fp, "w") as f:
+                f.write(fakepython)
+            os.chmod(fp, 0o755)
+            extra["PATH"] = os.path.join(hi, "fakebin") + os.pathsep + os.environ.get("PATH", "")
+        rc = run_scan_env(hi, **extra)
+        with open(alerts_path(hi), "rb") as f:
+            return rc, f.read().decode("utf-8", "replace").replace(hi, "~")
+
+    for env in envs:
+        rc, text = scan_text({"package-lock.json": TWO}, **env)
+        cases.append((f"security-scan: 12-30 {env} 下兩筆命中（一筆版本不顯示）→ 兩則告警都在、中文完好（實得 {text.count('[ALERT]')} 則）",
+                      rc == 0 and text.count("[ALERT]") == 2 and NOVER in text
+                      and "@tanstack/router-core@1.0.0:" in text))
+        rc, text = scan_text({"package.json": '{"dependencies": {"@uipath/a.b": "1"}}'}, **env)
+        cases.append((f"security-scan: 12-30 {env} 下 package.json 告警的中文說明完好",
+                      rc == 0 and "@uipath/(其餘不顯示,請自己打開檔案看)," in text))
+    rc, text = scan_text({"package-lock.json": TWO}, fakepython="#!/bin/sh\necho 'Traceback (fake)' >&2\nexit 1\n")
+    cases.append(("security-scan: 12-30 lockfile 的 python 段以非 0 結束、沒有輸出 → 走保守比對告警，不得無聲",
+                  rc == 0 and "Lockfile parse failed" in text and "@tanstack/react-router," in text
+                  and "@tanstack/router-core," in text))
+    rc, text = scan_text({"package-lock.json": TWO},
+                         fakepython='#!/bin/sh\n"' + sys.executable + '" "$@" | head -1\nexit 1\n')
+    cases.append(("security-scan: 12-30 lockfile 的 python 段輸出一筆後中斷 → 後面沒印到的套件仍由保守比對告警",
+                  rc == 0 and "Lockfile parse failed" in text and "@tanstack/router-core," in text))
+
+    leak_case("對照：正常的預覽版本號照印", pkgs({TS: {"version": "2.0.0-beta.12"}}), "@tanstack/react-router@2.0.0-beta.12:")
+    leak_case("package.json 正常套件名也只印範圍", ("package.json", '{"dependencies": {"@crowdstrike/foundry-js": "' + URL + '"}}'),
+              "@crowdstrike/(其餘不顯示,請自己打開檔案看),")
+
+    # 1j) 同一檔同一範圍命中多筆：lockfile 逐條目告警併成一則、package.json 同一則裡範圍只列一次；不同範圍、寫死名稱的不併。
+    MANY = {"node_modules/@uipath/%s" % n: {"version": "1.0.%d" % i} for i, n in enumerate(("a", "b", "c", "d"))}
+    MANY.update({"node_modules/@squawk/a": {"version": "1.0.0"}, "node_modules/@ctrl/tinycolor": {"version": "4.1.1"},
+                 "node_modules/x/node_modules/@ctrl/tinycolor": {"version": "4.1.2"}})
+    rc, text = scan_text({"package-lock.json": pkgs(MANY)[1]})
+    cases.append((f"security-scan: 12-30 lockfile 裡 @uipath/ 4 筆、@squawk/ 1 筆、@ctrl/tinycolor 2 個版本 → 共 4 則（實得 {text.count('[ALERT]')} 則）",
+                  rc == 0 and text.count("[ALERT]") == 4 and text.count("@uipath/") == 1 and text.count("@squawk/") == 1
+                  and "@ctrl/tinycolor@4.1.1:" in text and "@ctrl/tinycolor@4.1.2:" in text))
+    rc, text = scan_text({"package.json": json.dumps({"dependencies": {k.split("node_modules/")[-1]: "1" for k in MANY}})})
+    cases.append((f"security-scan: 12-30 package.json 同樣的內容 → 1 則，三個都列出、@uipath/ 只列一次（實得 {text.count('[ALERT]')} 則）",
+                  rc == 0 and text.count("[ALERT]") == 1 and text.count("@uipath/") == 1 and "@squawk/" in text and "@ctrl/tinycolor," in text))
+
+    # 1k) 2026-12-30 補：下列五組各對應一個原本沒有案例會變紅的改壞方式。
+    NOTE = "(其餘不顯示,請自己打開檔案看)"
+    # A. 有 python 時的三個範圍（結尾的「: affected family」只有逐條目那條路徑會印，用來確認走的不是保守比對）
+    for scope in ("@react-native-aria/", "@squawk/", "@tallyui/"):
+        leak_case(f"npm lockfile 的 {scope} 只印範圍、不印後面的名稱", pkgs({"node_modules/" + scope + "hunter2": {"version": "1.0.0"}}),
+                  f"-> {scope}{NOTE}: affected family")
+    # B. 同一範圍的一般命中與已知壞雜湊：訊息不同，不得併成一則
+    PLAIN = ("node_modules/@uipath/hunter2", {"version": "1.0.0"})
+    CRIT = ("node_modules/@uipath/fakepass", {"version": "1.0.1", "integrity": BAD_MISTRAL_SHA})
+    for order, pair in (("一般在前", (PLAIN, CRIT)), ("CRITICAL 在前", (CRIT, PLAIN))):
+        rc, text = scan_text({"package-lock.json": pkgs(dict(pair))[1]})
+        n_crit = text.count(f"[ALERT] CRITICAL: ~/proj/package-lock.json -> @uipath/{NOTE}: known-bad indicator")
+        n_plain = text.count(f"[ALERT] ~/proj/package-lock.json -> @uipath/{NOTE}: affected family")
+        cases.append((f"security-scan: 12-30 同一 lockfile 同一範圍有一般命中與已知壞雜湊（{order}）→ 兩則都在（實得 CRITICAL {n_crit}、一般 {n_plain}）",
+                      rc == 0 and n_crit == 1 and n_plain == 1 and "hunter2" not in text and "fakepass" not in text))
+    # C. 寫死名稱後面多接字串：逐條目解析時不算命中；package.json 與保守比對會命中，但只印清單上的字
+    #    （package.json 那條的過度命中是現況、不是期望：這兩條要守的只有「不印多出來的字」；日後把比對改精確而不再告警時，改這條的預期）
+    LONGER = "@tanstack/react-router-hunter2"
+    rc, text = scan_text({"package-lock.json": pkgs({"node_modules/" + LONGER: {"version": "1.0.0"},
+                                                     "node_modules/@tanstack/router-core": {"version": "1.0.0"}})[1]})
+    cases.append((f"security-scan: 12-30 npm lockfile 的 {LONGER} 不算命中、同檔的 @tanstack/router-core 照樣告警（實得 {text.count('[ALERT]')} 則）",
+                  rc == 0 and text.count("[ALERT]") == 1 and "-> @tanstack/router-core@1.0.0:" in text and "hunter2" not in text))
+    leak_case(f"package.json 的 {LONGER} 只印清單上的字", ("package.json", '{"dependencies": {"' + LONGER + '": "1"}}'),
+              "→ @tanstack/react-router, (")
+    leak_case(f"沒有 python3 時的 {LONGER} 只印清單上的字", pkgs({"node_modules/" + LONGER: {"version": "1.0.0"}}),
+              "-> @tanstack/react-router, (", no_python=True)
+    # D. 開頭是合格的預覽版本號、後面接任意字
+    for ver in ("1.2.3-beta.secret-host.example.test", "1.2.3-beta.1.hunter2"):
+        leak_case(f"npm 版本欄是 {ver}", pkgs({TS: {"version": ver}}), NOVER)
+    # E. 保守比對在 eucJP 下的中文說明（tr 沒有 LC_ALL=C 時會變亂碼）
+    if "ja_JP.eucJP" in avail:
+        rc, text = scan_text({"package-lock.json": pkgs({"node_modules/@uipath/a": {}})[1]},
+                             LC_ALL="ja_JP.eucJP", SECURITY_SCAN_FORCE_NO_PYTHON="1")
+        cases.append(("security-scan: 12-30 沒有 python3、ja_JP.eucJP 下保守比對告警的中文說明完好",
+                      rc == 0 and "python3 unavailable" in text and f"-> @uipath/{NOTE}, (" in text))
+    else:
+        print("註：這台沒有 ja_JP.eucJP locale，略過 1 條 security-scan 保守比對中文說明的案例")
 
     hobf = new_home("scan-obfuscated")
     settings_dir = os.path.join(hobf, "sample", ".claude")
@@ -3820,7 +4140,7 @@ def check_portability(cases, td):
             f.write(b"\0\n" + body)
     run("security-scan.sh", h, SECURITY_SCAN_FORCE_NO_PYTHON="1")
     got = alerts(h)
-    for what, needle in ((".npmrc 自訂 registry", b"Custom registry"), ("package.json 受影響套件", b"p1/package.json"),
+    for what, needle in ((".npmrc 說無法可靠解析", "~/.npmrc 含 NUL 位元組".encode()), ("package.json 受影響套件", b"p1/package.json"),
                          ("lockfile 保守比對", b"p2/pnpm-lock.yaml")):
         cases.append((f"security-scan: 含 NUL 的檔案仍告警——{what}", needle in got))
     h = new_home("nul-clean")
@@ -3866,7 +4186,7 @@ def check_portability(cases, td):
         cases.append(("security-scan: 路徑含非 UTF-8 位元組、內容正常的 lockfile → 逐條告警，不退回保守比對",
                       b"@tanstack/react-router@1.9.9: affected family" in got and b"conservative" not in got))
 
-    # 解析 lockfile 的 python 以非 0 結束：已印出的告警要留著，沒印到的由保守比對補上
+    # 條目的欄位型別不對時照樣逐條告警；解析的 python 以非 0 結束時，已印出的告警要留著，沒印到的由保守比對補上
     def lock_home(name, packages):
         h = new_home(name)
         os.makedirs(os.path.join(h, "p"))
@@ -3879,9 +4199,9 @@ def check_portability(cases, td):
         h = lock_home("badtype-" + what, {pre: {"version": "1.9.9"}, "node_modules/@mistralai/mistralai": bad, post: {"version": "4.1.1"}})
         run("security-scan.sh", h)
         got = alerts(h).decode()
-        cases.append((f"security-scan: lockfile 條目的 {what} 是數字 → 之前的條目告警仍在、之後的也有告警",
+        cases.append((f"security-scan: lockfile 條目的 {what} 是數字 → 前後的條目都逐條告警、不退回保守比對",
                       "@tanstack/react-router@1.9.9: affected family" in got
-                      and any("conservative" in l and "@ctrl/tinycolor" in l for l in got.splitlines())))
+                      and "@ctrl/tinycolor@4.1.1: affected family" in got and "conservative" not in got))
 
     pybin = os.path.join(base, "fake-py")
     os.makedirs(pybin)
@@ -3896,7 +4216,7 @@ def check_portability(cases, td):
     real_py = shlex.quote(sys.executable)
     good = {pre: {"version": "1.9.9"}, post: {"version": "4.1.1"}}
     # python 3.6 沒有 reconfigure：把 stdout 換成沒有該方法的物件來模擬
-    old_py = fake_py("exec " + real_py + """ <(printf '%s\\n' 'import sys' 'class O:' '    def __init__(s, f): s.write, s.flush = f.write, f.flush' 'sys.stdout = O(sys.stdout)'; cat) "${@:2}"\n""")
+    old_py = fake_py("exec " + real_py + """ <(printf '%s\\n' 'import sys' 'class O:' '    def __init__(s, f): s.write, s.flush, s.buffer = f.write, f.flush, f.buffer' 'sys.stdout = O(sys.stdout)'; cat) "${@:2}"\n""")
     h = lock_home("old-python", good)
     run("security-scan.sh", h, PATH=old_py)
     got = alerts(h).decode()
@@ -3908,7 +4228,7 @@ def check_portability(cases, td):
     p = run("security-scan.sh", h, PATH=dies)
     got = alerts(h).decode()
     cases.append(("security-scan: python 印出一條後以非 0 結束 → 該條保留，且整檔保守比對",
-                  p.returncode == 0 and "[ALERT] printed-before-crash\n" in got
+                  p.returncode == 0 and "/p/package-lock.json -> printed-before-crash\n" in got
                   and any("conservative" in l and "@tanstack/react-router" in l and "@ctrl/tinycolor" in l for l in got.splitlines())))
     h = lock_home("dying-python-clean", {"node_modules/left-pad": {"version": "1.0.0"}})
     run("security-scan.sh", h, PATH=fake_py("exit 1\n"))
@@ -4421,7 +4741,7 @@ def main():
               f"here-string 內跳脫引號、bash heredoc 內巢狀直譯器 heredoc、case 與函式定義包裝、"
               f"Blueprint 閉包字串內的 ) 與 getSchemaBuilder()->table 閉包 drop"
               f"、另有 16 條寫檔後以 _exec_signal 認不出的方式執行"
-              f"、2 條當下執行的寫法（未加引號 heredoc 內 $(…)、fi | $SHELL）、perl -pi 就地改受保護檔 2 條、sed 的間接寫法 5 條（find -exec／xargs／變數檔名／反斜線指令名／w 指令）、樣式含 | 時仍放行的 sed 寫法 6 條（sh -c 內層、註解或 heredoc 內文的撇號、續行、背景 &）、read-gate 的 {len(KNOWN_GAP_READ_CASES)} 條一行流／"
+              f"、2 條當下執行的寫法（未加引號 heredoc 內 $(…)、fi | $SHELL）、perl -pi 就地改受保護檔 2 條、sed 的間接寫法 5 條（find -exec／xargs／變數檔名／反斜線指令名／w 指令）、樣式含 | 時仍放行的 sed 寫法 6 條（sh -c 內層、註解或 heredoc 內文的撇號、續行、背景 &）、grm -rf 1 條與帶路徑或版本號的直譯器一行流 2 條、另有 2 條不是刻意保留的：git clean 旗標加引號、前面引號內含 ;（完整拼法 --force 也放行；改前就有、尚未決定）、read-gate 的 {len(KNOWN_GAP_READ_CASES)} 條一行流／"
               f"間接讀檔（2026-09-05 檔頭自陳 debt）；真正的邊界靠工具層白名單與 "
               f"deny 規則（ask 實測不跳提示，見 security.md §5）。")
     for f in failures:
