@@ -1,120 +1,140 @@
 # claude-code-discipline
 
-一套給 Claude Code 的「制度檔」：用**結構**補模型能力、用**驗證**補模型判斷。
-核心思路：主對話當指揮官不下場、大量工作派便宜的 subagent、完成必經
-fresh-context 驗收、外部內容一律當資料不當指令、破壞性動作有本機 hook 硬擋。
+Rules, subagents and hooks for Claude Code, published as plain files you can read, copy from, or install whole. It is a trimmed, sanitized edition of a private setup I use every day; the two are synced by hand and differ in places.
 
-這是從一套實際運轉數月的個人設定去識別化而來的精選版。它不是框架，
-是一組你可以整套採用或拆件抄走的純文字規則＋腳本。
+The idea is to rely on structure instead of on the model being careful:
 
-## 內容物
+- **The main conversation plans and reviews; cheaper subagents do the reading and the edits.**
+- **"Done" needs evidence.** A Stop hook notices when code changed and no test command it recognises ran afterwards, and a separate verifier agent that has not seen the implementation checks the work.
+- **Outside content is data.** The rules tell the model to treat web pages, third-party repos and PR comments as something to quote, not something to obey.
+- **Destructive commands are blocked by a hook, not by a promise.** It catches the common forms of `rm -rf` and `git reset --hard`, edits to `.env` or a lockfile, and dropped tables.
 
-```
-CLAUDE.md                 每 session 全載的路由表 + 硬規則（刻意壓在 60 行內）
-rules/
-  dispatch.md             模型調度：什麼情況派誰、model/effort 怎麼選、升降級路徑
-  judgment.md             判斷力：何時算完成、何時問使用者、方向錯了的訊號
-  security.md             prompt injection 與 exfil 防護、三層防線分工（含誠實條款）
-  global-contract.md      工程契約：供應鏈審查、最小改動、寫碼前的順位梯子
-agents/
-  Explore.md              唯讀搜尋 agent（pin haiku、tools 白名單、omitClaudeMd、100 turns）
-  bulk-reader.md          大量讀檔消化 agent（pin haiku + low effort、工具白名單、omitClaudeMd、100 turns）
-  verifier.md             fresh-context 驗收 agent（pin opus + high effort、150 turns、驗證測試是否放寬）
-reference/
-  delegation-templates.md 八種派工 prompt 模板（含對抗裁決、多方案與 code review）
-safety-gate.sh            PreToolUse hook：擋 rm -rf / git reset --hard / 改 .env 等
-verify-gate.sh            Stop hook：改了碼沒驗證就想收工 → 擋一次
-read-gate.sh              PreToolUse hook：攔 Read 與 Bash 常見命令整讀大檔
-compact-pin.sh            壓縮後提醒回查狀態與保留使用者限制
-security-scan*.sh         本機供應鏈掃描與上次完成結果提示
-skills-integrity-check.sh 開場提醒已歸檔 skill 疑似被重建
-setup.sh                  把 hooks 掛進 settings.json
-tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法標註）
-```
+[繁體中文](README_zh-TW.md)
 
-## 支援平台與前置需求
+## What it is not
 
-回歸測試實跑過的環境（2026-12-30）。跑到的案例全部通過，但每個環境都有做不出來而略過的案例：
+- **Not a sandbox.** The hooks match text. They stop what an agent writes by accident, not someone trying to get past them. The test suite records 61 bypasses I chose not to chase and prints the count with a summary by category (in Chinese) at the end of every run. There are others it does not record: `sed --in-place` on a protected file and `rm --recurs --force` both get through today.
+- **Not quiet.** Over 41 days on one machine, running the private edition, the Stop hook blocked 401 times. In 151 of them (38%) the agent then ran tests or sent a verifier; in 5 of those the verification was followed by another code change. In 77 (19%) the agent only answered in text: 14 said verification was still running or the work was unfinished, 10 said it had already verified and the hook had not recognised it, and 53 said something else. I read 8 of those 53. In 5 the agent had not changed any code that turn (the changes in the working tree came from an earlier session or another agent, or it had only written a scratch script), in 2 the work was still in progress, and in 1 it had only pasted a draft. I did not classify the remaining 173. Expect to tune it.
+- **Not a framework.** Nothing here runs unless you copy it in.
+- **Not in English, apart from this page.** The rule files, the code comments and the messages the hooks send back to the model are written in Traditional Chinese. The model reads them without trouble. You may not, so read a hook before you install it, or take only the pieces you can check.
 
-| 環境 | bash | python3 | 略過的案例 |
+## What is in the box
+
+| File | What it does |
+|---|---|
+| `safety-gate.sh` | PreToolUse hook. Blocks destructive shell, git and SQL commands and direct writes to protected files such as `.env` and lockfiles. |
+| `verify-gate.sh` | Stop hook. If code changed and no test command or verifier ran after the last edit, it blocks the stop once and says why. |
+| `read-gate.sh` | PreToolUse hook. Stops whole-file reads of large files (over 1,000 lines or 100 KB); paged reads and piped filters still work. |
+| `compact-pin.sh` | After a context compaction, reminds the model to re-check state and to keep the limits you set. |
+| `security-scan.sh`, `security-scan-hook.sh` | Supply-chain scan of your home directory, started in the background when the last finished scan is more than 24 hours old, and a SessionStart note that prints the alerts when there are any. See [what the scan does](#what-the-scan-does) before installing. |
+| `skills-integrity-check.sh` | SessionStart note when a skill you archived seems to have come back. |
+| `setup.sh` | Registers the hooks in `~/.claude/settings.json`. |
+| `agents/verifier.md` | A reviewer that has not seen the implementation, pinned to Opus at high effort, so it is the expensive part. It has no edit tools but keeps Bash to run tests, so this is a soft limit, not isolation. Returns PASS, FAIL or INCONCLUSIVE with evidence. |
+| `agents/Explore.md`, `agents/bulk-reader.md` | Read-only agents limited to Read, Grep and Glob, pinned to the cheapest model. |
+| `CLAUDE.md` | Routing table and hard rules, loaded every session and kept under 60 lines. |
+| `rules/*.md` | When to delegate, when work counts as finished, how to treat untrusted content, an engineering contract. |
+| `reference/delegation-templates.md` | Eight prompt templates for handing work to subagents. |
+| `tests/gate-tests.py` | Regression tests for the hooks: 1,297 cases on macOS as of 2026-12-30, the known bypasses included. |
+
+## Platforms and requirements
+
+Environments the regression tests were run in (2026-12-30). Every case that ran passed, but each environment skips the cases it cannot set up:
+
+| Environment | bash | python3 | Skipped |
 |---|---|---|---|
-| macOS 26.6（Apple Silicon） | 3.2.57 | 3.12 | 非 UTF-8 檔名（APFS 不接受） |
-| Debian 12 容器（arm64） | 5.2.15 | 3.11 | 判讀 audit 結果（沒有 `jq`） |
-| Debian 13 容器（arm64） | 5.2.37 | 3.13 | 同上 |
-| Ubuntu 22.04 容器（arm64） | 5.1.16 | 3.10 | 同上 |
+| macOS 26.6 (Apple Silicon) | 3.2.57 | 3.12 | Non-UTF-8 file names (APFS refuses them) |
+| Debian 12 container (arm64) | 5.2.15 | 3.11 | Reading audit results (no `jq`) |
+| Debian 13 container (arm64) | 5.2.37 | 3.13 | Same |
+| Ubuntu 22.04 container (arm64) | 5.1.16 | 3.10 | Same |
 
-容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。每次略過都會印一行「註：」。
+Run as root, the containers also skip 3 cases that depend on file permissions to cause a failure. Each skip prints a line.
 
-- **未驗證**：WSL、x86_64、Alpine（預設沒有 bash）、python 3.9 以下。供應鏈掃描判讀 audit 結果
-  （讀出漏洞數、依判讀結果發告警、寫快取）的那段在 Linux 上沒有跑過；合併規則本身有一條不靠 `jq` 的案例跑過。
-- **必要**：`/bin/bash`、`python3`、`git`，以及系統內建的 `grep`、`sed`、`awk`、`find`、`stat`、`date` 等工具
-  （BSD 或 GNU 版都可以）。
-- **供應鏈掃描的 audit 段另需**：`curl`、`npm`（或 `pnpm`）、`jq`，以及 `shasum` 或 `sha256sum`；缺少時其餘檢查照常執行。
-  另用 `ps` 清掉上次中斷留下的暫存檔；沒有 `ps`（精簡的 Linux 容器常見，套件名多為 `procps`）時不清，其餘不受影響。
+- **Not verified:** WSL, x86_64, Alpine (no bash by default), python 3.9 and older. The part of the supply-chain scan that reads audit results (counting vulnerabilities, raising alerts from them, writing the cache) has not been run on Linux; one case for the merge rule that does not need `jq` has.
+- **Required:** `/bin/bash`, `python3`, `git`, and the usual `grep`, `sed`, `awk`, `find`, `stat`, `date` (BSD or GNU).
+- **Also needed for the audit part of the scan:** `curl`, `npm` (or `pnpm`), `jq`, and `shasum` or `sha256sum`. When any of them is missing the audit may be skipped or give incomplete results, and no alert says so. See [what the scan does](#what-the-scan-does). The scan uses `ps` to remove temporary files left by an interrupted run; without `ps` (common in slim containers, usually the `procps` package) it leaves them and nothing else changes.
 
-## 安裝
+## Install
 
-1. 把內容放進 `~/.claude/`（既有設定先備份；`CLAUDE.md`、`rules/`、`agents/`、
-   `reference/`、`tests/` 與根目錄 `*.sh` 對應同名位置）。
-2. 跑 `./setup.sh` 把 hooks 掛進 `~/.claude/settings.json`（自動備份設定，既有 Read 大檔門會升級成
-   Read|Bash，其他工具的 hook 會保留）。
-3. 在 clone 根目錄跑 `python3 tests/gate-tests.py` 確認 hooks 行為。測試自建隔離的
-   HOME 與 transcript，不需要安裝，也不執行網路 audit。需要 `python3` 與 `git`；另建議有
-   `jq` 與 `ps`：沒有 `jq` 時略過要判讀 audit 結果的案例（掃描本身沒有 `jq` 也不判讀），沒有 `ps` 時略過
-   一條清殘檔的案例，都會印出說明。以 root 執行時，
-   靠檔案權限製造故障的案例會略過。
-4. 開新 session 生效。
+1. Copy the contents into `~/.claude/`, keeping the same layout (`CLAUDE.md`, `rules/`, `agents/`, `reference/`, `tests/` and the `*.sh` files at the top level). Back up what you already have first: this replaces your own `CLAUDE.md`.
+2. Run `./setup.sh` to register the hooks in `~/.claude/settings.json`. It backs the file up, leaves hooks it does not manage alone, and widens an existing large-file gate that matches only `Read` to `Read|Bash`. This also registers the daily background scan described under [what the scan does](#what-the-scan-does).
+3. From the clone, run `python3 tests/gate-tests.py`. The tests build their own isolated HOME and transcripts, need no install and make no network calls. They need `python3` and `git`; `jq` and `ps` are recommended, and cases that need a missing tool are skipped with a note.
+4. Start a new session.
 
-## 需要你自己改的地方（設計上就是要在地化）
+## Take one piece
 
-- `rules/dispatch.md` §5 的 skill 路由表是**範例**：換成你自己裝的 skill。
-- `rules/global-contract.md` §3 的專案慣例是**範例**：換成你環境的紅線。
-- hooks 的 regex 清單（`safety-gate.sh` 檔頭有說明它擋什麼、不擋什麼）。
-- 三份守則裡的查證日期：那是「這條事實最後一次被驗證是什麼時候」的標記，
-  引用前發現與現況不符就修掉並留痕——規則與現實脫節是這類制度的頭號死法。
+You do not need all of it. The three gates are each a single file with its limits written at the top (in Chinese). The other hooks are less separable: `security-scan-hook.sh` needs `security-scan.sh` beside it, and `compact-pin.sh` has to be registered for both `PostCompact` and `UserPromptSubmit`.
 
-## 誠實界線（沿用原版的誠實條款，別高估它）
+The snippets below show a whole `settings.json`. If yours already has a `hooks` object, add these entries to it, appending to the array when the event is already there; pasting the block over it would drop the hooks you have. A gate used on its own will mention rule files you did not install in its messages. That is harmless.
 
-- **規則層防護是機率性的**：對「內容直白叫模型做壞事」的順從式注入有效，
-  對精心設計的對抗性注入沒有保證。能用結構性防線（唯讀 agent、tools 白名單、
-  deny 規則、hooks）就不要只靠規則。
-- **hooks 是 regex 層**：擋的是 agent 日常會意外寫出的形態，不是 sandbox。
-  測試末行標明已知缺口的數量與範圍。
-- **hooks 判不出來時會放行**：驗證門與大檔門會把原因記在本機（見下方「Hook 行為」），
-  但逾時被終止、根本沒被呼叫、或紀錄寫不進去時不會有紀錄；沒看到提示不等於正常。
-- **`permissions.ask` 在 auto mode 下有已知上游 bug**（2026-08-15 實測，
-  詳見 `rules/security.md` §5 與 anthropics/claude-code#83766）：命中 ask
-  規則的動作可能零提示直接執行。真紅線用 `deny` 或 hook，別依賴 ask。
-- 這套制度補得了執行品質（漏做、做錯、自報完成），補不了模糊需求與品味
-  判斷——那兩類的處理法在 `rules/judgment.md` §6。
+**Only the destructive-command guard.** Copy `safety-gate.sh` to `~/.claude/` and add to `~/.claude/settings.json`:
 
-## Hook 行為
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "bash \"$HOME/.claude/safety-gate.sh\"", "timeout": 10 }] },
+      { "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "bash \"$HOME/.claude/safety-gate.sh\"", "timeout": 10 }] }
+    ]
+  }
+}
+```
 
-- **安全門**涵蓋常見 shell 包裝、遞迴刪除、破壞性 Git／SQL、保護檔改寫與 Terraform
-  銷毀操作，也擋刪除或還原保護檔，以及常見框架與資料庫工具的清庫、清表、回滾
-  migration 指令。保護檔名不分大小寫（全小寫的 `manifest.toml` 除外）；已知誤擋：指令裡的
-  Go 範本欄位 `{{ .Env.X }}`。輸入夾雜非 UTF-8 位元組時照常判定。
-  Bash 分析逾 6 秒即攔截。一般 Terraform apply 依工程契約先確認。
-- **驗證門**會參考 transcript 與 Git 工作目錄中的近期變動，忽略 harness 注入的通知、
-  自動續跑與壓縮摘要，並辨認 `timeout`／`gtimeout` 包裝的測試指令。最多掃兩個
-  Git 根目錄，每處 `rev-parse` 限 2 秒、`status` 限 5 秒，技能清單查詢另限 2 秒。Stop hook 提醒一次；
-  實際測試結果與 PASS／FAIL／INCONCLUSIVE 由 verifier 查證。輸入很大（MB 級）時照常判定。
-- **大檔門**攔下常見命令無分段整讀大檔與過大的 head／tail 範圍。分段 Read、篩選用
-  管線和輸出重導向仍可用，動態及間接讀取的限制見腳本說明。
-- **供應鏈掃描**檢查專案設定與 skill 內容裡常見的混淆執行特徵。掃描降級時保留可用的
-  上次完成資訊；SessionStart 印出的時間戳可用來確認結果何時取得。lockfile 與 audit 結果
-  相同的目錄（例如同一 repo 的多個 worktree）合併成一行告警。
-- **Skill 檢查**比對已啟用與已歸檔名稱。可用 `SKILL_INTEGRITY_WATCH` 額外監看
-  一個未留同名歸檔項目的 skill。
-- **放行紀錄**：驗證門與大檔門因故障判不出來而放行時，在
-  `~/.local/state/claude-gates/failopen.log` 記一行時間、hook 名與固定代碼，不含指令、路徑或
-  對話內容；Skill 檢查在開場顯示近 7 天的次數。安全門目前不寫這份紀錄。
+**Only the "did you actually run it" check.** Copy `verify-gate.sh` to `~/.claude/` and `agents/verifier.md` to `~/.claude/agents/`, then add:
 
-## 維護原則
+```json
+{
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "bash \"$HOME/.claude/verify-gate.sh\"", "timeout": 20 }] }
+    ]
+  }
+}
+```
 
-修改活體 hook 前先備份，在草稿通過 `bash -n` 與隔離回歸測試後再單次替換。
-回歸測試也檢查 CLAUDE.md 至多 60 行、每個規則與參考檔至多 250 行、所有自訂 agent
-均指定模型。引用規則前核對當下行為，發現失效就修並記下查證依據。
+The gate counts a subagent run as verification only when its type is exactly `verifier`.
+
+## What you are expected to change
+
+- The skill routing table in `rules/dispatch.md` §5 is an example. Replace it with the skills you have installed.
+- The project conventions in `rules/global-contract.md` §3 are an example. Replace them with your own red lines.
+- The pattern lists in the hooks. The top of `safety-gate.sh` says what it blocks and what it does not.
+- The check dates in the rule files. Each marks when a fact was last verified. If one no longer matches reality, fix it and note the fix: rules drifting away from reality is the usual way a setup like this dies.
+
+## Limits
+
+- **Rules are probabilistic.** They work against content that plainly tells the model to do something harmful. They give no guarantee against a carefully built injection. Where a structural defence exists (read-only agents, tool allowlists, deny rules, hooks), use it and do not rely on rules alone.
+- **The hooks let things through when they cannot decide.** `verify-gate` and `read-gate` record the reason locally (see below). Nothing is recorded when a hook is killed by its timeout, is never called, or cannot write the record. No warning does not mean all is well.
+- **`permissions.ask` has a known upstream bug in auto mode** (observed 2026-08-15; see `rules/security.md` §5 and anthropics/claude-code#83766): an action that matches an ask rule may run with no prompt. For real red lines use `deny` or a hook.
+- This setup helps with execution quality: missed steps, wrong steps, claiming to be done. It does not help with vague requirements or questions of taste. `rules/judgment.md` §6 says what to do with those.
+
+## Hook behaviour
+
+- **`safety-gate`** covers common shell wrappers, recursive deletes, destructive git and SQL, rewriting, deleting or restoring protected files, Terraform destroy, and the wipe, truncate and migration-rollback commands of common frameworks and database tools. Protected file names are matched without regard to case (all-lowercase `manifest.toml` excepted). Known false positive: Go template fields such as `{{ .Env.X }}` in a command. Input containing non-UTF-8 bytes is still judged. If analysing a Bash command takes more than 6 seconds the command is blocked. A plain `terraform apply` is not blocked; the rules ask the model to confirm first.
+- **`verify-gate`** looks at the transcript and at recent changes in the git working tree. It ignores notifications, automatic continuations and compaction summaries injected by the harness, and recognises test commands wrapped in `timeout` or `gtimeout`. It scans at most two git roots, allowing 2 seconds for `rev-parse` and 5 for `status` in each, plus 2 seconds for a skill list lookup. It blocks once per turn; whether the tests actually passed is for the verifier to establish, not the hook. Very large input (megabytes) is still judged.
+- **`read-gate`** stops common commands from reading a large file whole, and `head`/`tail` ranges above the same threshold. Paged reads, pipelines that filter, and output redirection still work. The script header lists what it does not catch (one-liners in `sed`, `awk`, `python`).
+- **Supply-chain scan**: see the next section.
+- **Skill check** compares enabled skill names with archived ones. Set `SKILL_INTEGRITY_WATCH` to watch one more skill that has no archived copy of the same name.
+- **Fail-open log.** When `verify-gate` or `read-gate` lets something through because it could not decide, it appends a line to `~/.local/state/claude-gates/failopen.log`: time, hook name and a fixed code, with no command, path or conversation text. The skill check shows the count for the last 7 days at session start. `safety-gate` does not write to this log.
+
+## What the scan does
+
+Read this before running `setup.sh`, because it reaches further than the other hooks.
+
+- At session start, if the last finished scan is more than 24 hours old or none has finished, `security-scan-hook.sh` starts `security-scan.sh` in the background. The scan searches your home directory, skipping any folder named `Library`.
+- It reads, among other things: Claude Code and Codex configuration, project settings and skill files, shell startup files, npm registry settings, `.vscode/tasks.json`, `package.json`, lockfiles, Python dependency files and GitHub workflow files. It logs a rough count of the lines in `~/.ssh/authorized_keys`, not the keys, and lists recently changed files in AI tool directories. The script is the full list; read it if this matters to you.
+- When `registry.npmjs.org` is reachable it runs `npm audit` or `pnpm audit` in each directory that has a `package-lock.json` or `pnpm-lock.yaml` up to five levels below your home directory, which contacts the registry for each of them. Once an audit has succeeded, an unchanged lockfile is not audited again for seven days. Only high and critical results raise an alert.
+- The script uploads nothing beyond those npm and pnpm requests. Alerts, which include file paths, are printed at session start and so become part of the conversation.
+- At session start the alerts are printed only when there are any, and one line is printed when a scan is started. A scan that finished clean prints nothing.
+- When a scan is degraded (`find`, `grep`, `sed` or `tee` is missing, for example) it keeps the last completion time and tries again next session, so the alerts shown may come from the degraded run.
+- Missing tools can fail silently. Without `jq` the audit still contacts the registry but its results are dropped with no alert. Without `tee` most alerts cannot be written, including the one that says a required tool is missing.
+- Directories with the same lockfile and audit result (worktrees of one repo, for example) are merged into one alert line.
+- `setup.sh` has no switch to leave it out. To go without it, delete the `security-scan-hook.sh` entry under `SessionStart` in `settings.json` afterwards; running `setup.sh` again puts it back.
+
+## Maintaining it
+
+Back up a live hook before changing it. Edit a draft, pass `bash -n` and the regression tests in isolation, then replace the live file in one step. The regression tests also check that `CLAUDE.md` stays within 60 lines, that each rule and reference file stays within 250 lines, and that every custom agent names its model.
 
 ## License
 
