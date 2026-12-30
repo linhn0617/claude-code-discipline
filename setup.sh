@@ -15,6 +15,7 @@ SETTINGS="$CLAUDE_DIR/settings.json"
 if ! command -v python3 >/dev/null 2>&1; then
   echo "需要 python3（本腳本與各 gate/hook script 都用它解析 JSON）。" >&2
   echo "macOS：xcode-select --install 或 brew install python3" >&2
+  echo "Linux：用發行版的套件管理工具安裝 python3" >&2
   exit 1
 fi
 

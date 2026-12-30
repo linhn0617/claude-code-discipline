@@ -25,7 +25,8 @@ if [ -s "$ALERTS" ]; then
     _ts=$(cat "$TIMESTAMP_FILE" 2>/dev/null)
     case "$_ts" in
       ''|*[!0-9]*) : ;;
-      *) echo "掃描完成時間：$(date -r "$_ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$_ts")" ;;
+      # 先試 -d：BSD date 不認得它、直接失敗；反過來 GNU 的 -r 是讀檔案時間，cwd 剛好有同名檔就印錯
+      *) echo "掃描完成時間：$(date -d "@$_ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || date -r "$_ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$_ts")" ;;
     esac
   fi
   echo "完整 log：$SCAN_LOG"

@@ -32,6 +32,26 @@ setup.sh                  把 hooks 掛進 settings.json
 tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法標註）
 ```
 
+## 支援平台與前置需求
+
+回歸測試實跑過的環境（2026-12-30）。跑到的案例全部通過，但每個環境都有做不出來而略過的案例：
+
+| 環境 | bash | python3 | 略過的案例 |
+|---|---|---|---|
+| macOS 26.6（Apple Silicon） | 3.2.57 | 3.12 | 非 UTF-8 檔名（APFS 不接受） |
+| Debian 12 容器（arm64） | 5.2.15 | 3.11 | 判讀 audit 結果（沒有 `jq`） |
+| Debian 13 容器（arm64） | 5.2.37 | 3.13 | 同上 |
+| Ubuntu 22.04 容器（arm64） | 5.1.16 | 3.10 | 同上 |
+
+容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。每次略過都會印一行「註：」。
+
+- **未驗證**：WSL、x86_64、Alpine（預設沒有 bash）、python 3.9 以下。供應鏈掃描判讀 audit 結果
+  （讀出漏洞數、依判讀結果發告警、寫快取）的那段在 Linux 上沒有跑過；合併規則本身有一條不靠 `jq` 的案例跑過。
+- **必要**：`/bin/bash`、`python3`、`git`，以及系統內建的 `grep`、`sed`、`awk`、`find`、`stat`、`date` 等工具
+  （BSD 或 GNU 版都可以）。
+- **供應鏈掃描的 audit 段另需**：`curl`、`npm`（或 `pnpm`）、`jq`，以及 `shasum` 或 `sha256sum`；缺少時其餘檢查照常執行。
+  另用 `ps` 清掉上次中斷留下的暫存檔；沒有 `ps`（精簡的 Linux 容器常見，套件名多為 `procps`）時不清，其餘不受影響。
+
 ## 安裝
 
 1. 把內容放進 `~/.claude/`（既有設定先備份；`CLAUDE.md`、`rules/`、`agents/`、
@@ -39,7 +59,10 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 2. 跑 `./setup.sh` 把 hooks 掛進 `~/.claude/settings.json`（自動備份設定，既有 Read 大檔門會升級成
    Read|Bash，其他工具的 hook 會保留）。
 3. 在 clone 根目錄跑 `python3 tests/gate-tests.py` 確認 hooks 行為。測試自建隔離的
-   HOME 與 transcript，不需要安裝，也不執行網路 audit。
+   HOME 與 transcript，不需要安裝，也不執行網路 audit。需要 `python3` 與 `git`；另建議有
+   `jq` 與 `ps`：沒有 `jq` 時略過要判讀 audit 結果的案例（掃描本身沒有 `jq` 也不判讀），沒有 `ps` 時略過
+   一條清殘檔的案例，都會印出說明。以 root 執行時，
+   靠檔案權限製造故障的案例會略過。
 4. 開新 session 生效。
 
 ## 需要你自己改的地方（設計上就是要在地化）

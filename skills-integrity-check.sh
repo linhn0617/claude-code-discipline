@@ -17,7 +17,7 @@ if [ -d "$SKILLS_DIR" ] && [ -d "$ARCHIVED_DIR" ]; then
     <(ls "$SKILLS_DIR" 2>/dev/null | sort) \
     <(ls "$ARCHIVED_DIR" 2>/dev/null | sort) 2>/dev/null)
   if [ -n "$REVIVED" ]; then
-    LIST=$(echo "$REVIVED" | tr '\n' '、' | sed 's/、$//')
+    LIST=${REVIVED//$'\n'/、}   # 不用 tr：GNU tr 逐位元組取代，會把多位元組的頓號切壞
     echo "⚠️ 已歸檔 skill 疑似被重建(通常是 skill 套件升級的 setup 所致):${LIST}"
   fi
 fi
@@ -68,7 +68,8 @@ if _gate_log_ok "$GATE_LOG" || _gate_log_ok "$GATE_LOG.1"; then
     IFS=$'\t' read -r N BAD LAST PARTIAL LIST <<< "$SUMMARY"
     if [ "$N" != 0 ]; then
       LEAST=""; [ "$PARTIAL" = 1 ] && LEAST="至少 "   # 更早的可能已被換檔蓋掉
-      echo "⚠️ 收工門／讀檔門近 7 天有 ${LEAST}${N} 次因故障判不出來而放行：${LIST}（最近 $(date -r "$LAST" '+%m-%d %H:%M' 2>/dev/null)）。紀錄：~/.local/state/claude-gates/failopen.log"
+      # date 先試 -d：GNU 的 -r 是讀檔案時間，cwd 剛好有同名檔就印錯；BSD 不認得 -d、直接失敗
+      echo "⚠️ 收工門／讀檔門近 7 天有 ${LEAST}${N} 次因故障判不出來而放行：${LIST}（最近 $(date -d "@$LAST" '+%m-%d %H:%M' 2>/dev/null || date -r "$LAST" '+%m-%d %H:%M' 2>/dev/null || echo "$LAST")）。紀錄：~/.local/state/claude-gates/failopen.log"
     fi
     [ "$BAD" != 0 ] && echo "⚠️ gate 放行紀錄另有 ${BAD} 行格式不符（內容不顯示，可能被別的程式寫過）：~/.local/state/claude-gates/failopen.log"
   fi

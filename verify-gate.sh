@@ -110,11 +110,13 @@ def _gov_skill_dirs():
                            capture_output=True, timeout=2)
         if r.returncode != 0:   # git 出錯不丟例外，輸出是空的，看起來像「沒有」
             FAILOPEN.add("skill_list")
-        out = r.stdout.decode("utf-8", "replace")
-        for path in out.split("\0"):
-            parts = path.split("/")
-            if len(parts) >= 3 and parts[0] == "skills" and parts[1]:
-                dirs.add(parts[1])
+        # fsdecode：非 UTF-8 的目錄名要與 state_edit_time 的路徑寫法相同（surrogate）。原本的 U+FFFD 寫法保留：
+        # 工具輸入經過 JSON 時，壞位元組可能已被換成它
+        for out in (os.fsdecode(r.stdout), r.stdout.decode("utf-8", "replace")):
+            for path in out.split("\0"):
+                parts = path.split("/")
+                if len(parts) >= 3 and parts[0] == "skills" and parts[1]:
+                    dirs.add(parts[1])
     except Exception:
         FAILOPEN.add("skill_list")
     try:
@@ -242,13 +244,14 @@ def state_edit_time(since, cwd, include_gov):
     回傳其中最新的 mtime；沒有或 git 失敗 → None（fail-open）。
     GOV_ROOT 只在 include_gov（本輪工具輸入提到過它）時掃——commit 前 code-review：一律掃的話，
     另一個 session 正在改規則檔，這個沒碰 ~/.claude 的 session 收工也會被擋。"""
+    # errors=surrogateescape：Linux 的檔名可以含非 UTF-8 位元組，strict 會丟例外、整個狀態判定放行
     roots = []
     for d in (cwd, GOV_ROOT if include_gov else None):
         if not d:
             continue
         try:
             r = subprocess.run(["git", "-C", d, "rev-parse", "--is-inside-work-tree", "--show-toplevel"],
-                               capture_output=True, text=True, timeout=2)
+                               capture_output=True, text=True, errors="surrogateescape", timeout=2)
             # 第一行是 true／false，第二行才是根目錄。沒有工作樹的有效 repo（bare＋worktree 的專案根、cwd 在 .git 裡）
             # 會印 false 再以 128 結束，屬正常；repo 壞掉時連第一行都沒有。併在同一次呼叫，不多佔逾時預算
             inside, _, top = r.stdout.partition("\n")
@@ -268,7 +271,7 @@ def state_edit_time(since, cwd, include_gov):
             # rev-parse 與 status 各限時 2 秒與 5 秒；另最多一次技能清單查詢限時 2 秒。
             r = subprocess.run(["git", "-C", top, "status", "--porcelain", "-z",
                                 "--untracked-files=all", "--no-renames"],
-                               capture_output=True, text=True, timeout=5)
+                               capture_output=True, text=True, errors="surrogateescape", timeout=5)
             if r.returncode != 0:
                 FAILOPEN.add("git_status")
             out = r.stdout

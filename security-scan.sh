@@ -47,8 +47,10 @@ _check_state_symlinks() {
 # 取代舊版「只寫 timestamp、靠 age 判斷」的節流——舊版非原子，同一瞬間開兩個
 # session 仍可能雙跑並互相截斷/交錯同一份 log/alerts 檔。搶不到鎖就直接
 # exit 0，不動任何檔案(含不 truncate 既有 ALERTS，讓上一輪結果留著)。
+# 先試 GNU 的 -c：BSD stat 不認得它，只印 stderr；反過來 GNU 的 -f 是「檔案系統狀態」，會先印一大段
+# 文字才失敗，age 的算術因此報錯、整個取鎖判斷被放棄，變成有鎖也照跑。
 _lock_mtime() {
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+  stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
 }
 
 _lock_owner_alive() {
@@ -149,6 +151,13 @@ info() {
   echo "[info] $1" >> "$LOG"
 }
 
+# 要把命中內容當輸出的 grep 用這個。檔案被當成二進位（例如夾一個 NUL）時，BSD grep 與舊版 GNU grep 把
+# 「Binary file … matches」印在 stdout，照樣觸發告警；GNU grep 3.5 起改印 stderr，stdout 全空＝漏報。
+# 把那句（只有那句）併回 stdout。LANGUAGE=en：訊息不隨語系翻譯，又不動到比對用的 LC_CTYPE。
+_grep_text() {
+  { LANGUAGE=en grep "$@" 2>&1 >&3 | LC_ALL=C grep 'binary file matches$'; } 3>&1
+}
+
 # 2026-08-07(Phase 4 #17)：set +e 讓失敗階段靜默跳過，卻照樣寫完成時間戳
 # ——結果是「零告警的假成功」再節流 24 小時。必要工具缺席即標記降級。
 degrade() {
@@ -242,7 +251,7 @@ if [ -f "$HOME/.npmrc" ]; then
   # (2026-07-31 codex review ×2: BSD grep 不支援 (?!…) lookahead;且 substring
   # 濾法會放過 registry.npmjs.org.evil.example。改抓值後「精確比對」官方值,
   # 尾斜線正規化。)
-  bad_reg=$(grep -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
+  bad_reg=$(_grep_text -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
     | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//; s:/+$::' \
     | grep -v -x "https://registry.npmjs.org" | head -3 | tr '\n' ' ')
   if [ -n "$bad_reg" ]; then
@@ -258,8 +267,8 @@ MISTRAL_BAD='@mistralai/(mistralai|mistralai-azure|mistralai-gcp)'
 POISONED="\"@ctrl/tinycolor\"|\"@crowdstrike/[^\"]*\"|\"@nestjs/devtools-integration\"|\"@ahmedhfarag/ngx-perfect-scrollbar\"|\"@ahmedhfarag/ngx-virtual-scroller\"|\"@react-native-aria/[^\"]*\"|\"json-rules-engine-simplified\"|\"rxnt-authentication\"|\"rxnt-healthchecks-nestjs\"|\"rxnt-kue\"|\"ngx-toastr\"|\"ng2-toastr\"|\"@bamboohrhrms/bamboohr-api\"|${TANSTACK_BAD}|${MISTRAL_BAD}|@uipath/[^\"@]*|@squawk/[^\"@]*|@tallyui/[^\"@]*|@beproduct/nestjs-auth|@draftauth/(client|core)|@draftlab/(auth|auth-router|db)|@supersurkhet/(cli|sdk)|@taskflow-corp/cli|@tolka/cli|@mesadev/(rest|saguaro|sdk)|@ml-toolkit-ts/(preprocessing|xgboost)|@dirigible-ai/sdk|@opensearch-project/opensearch|\"(agentwork-cli|cmux-agent-mcp|cross-stitch|git-branch-selector|git-git-git|ml-toolkit-ts|nextmove-mcp|safe-action|ts-dna|wot-api|guardrails-ai)\""
 
 find "$SCAN_ROOT" -type f -name "package.json" -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "*/node_modules/*" -print0 2>/dev/null | while IFS= read -r -d '' pkg; do
-  if grep -ohE "$POISONED" "$pkg" 2>/dev/null | head -1 | grep -q .; then
-    match=$(grep -ohE "$POISONED" "$pkg" 2>/dev/null | head -3 | tr '\n' ',')
+  if _grep_text -ohE "$POISONED" "$pkg" 2>/dev/null | head -1 | grep -q .; then
+    match=$(_grep_text -ohE "$POISONED" "$pkg" 2>/dev/null | head -3 | tr '\n' ',')
     alert "Direct dep in possibly-affected family: $pkg → $match (verify version)"
   fi
 done
@@ -311,7 +320,7 @@ POISONED_NOQUOTE=$(printf '%s' "$POISONED" | sed -e 's/\[\^"\]\*/.*/g' -e 's/"//
 _lockfile_fallback_alert() {
   local lock="$1" reason="$2"
   local hits
-  hits=$(grep -ohE "$POISONED_NOQUOTE" "$lock" 2>/dev/null | sort -u | tr '\n' ',')
+  hits=$(_grep_text -ohE "$POISONED_NOQUOTE" "$lock" 2>/dev/null | sort -u | tr '\n' ',')
   if [ -n "$hits" ]; then
     alert "$reason — conservative file-level fallback (no suppression): $lock -> $hits (verify manually)"
   fi
@@ -325,6 +334,10 @@ if [ "${SECURITY_SCAN_FORCE_NO_PYTHON:-0}" != "1" ] && command -v python3 >/dev/
     py_out=$(SCAN_POISONED_RAW="$POISONED" SCAN_KNOWN_CLEAN_SRI="$KNOWN_CLEAN_SRI" SCAN_BAD_HASH="$BAD_SHA_HASH" python3 - "$lock" <<'PY' 2>>"$LOG"
 import sys, re, os, json
 
+# Linux 的路徑可以含非 UTF-8 位元組；預設 strict 會在 print 時崩潰，該 lockfile 的告警就靜默消失
+# （reconfigure 是 3.7 起才有；更舊的 python 印不出來時以非 0 結束，由 bash 端走保守比對）
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="backslashreplace")
 lock = sys.argv[1]
 poisoned_raw = os.environ.get("SCAN_POISONED_RAW", "")
 clean_sri_raw = os.environ.get("SCAN_KNOWN_CLEAN_SRI", "")
@@ -527,6 +540,7 @@ for name, version, integrity in entries:
     print(f"{level}:{msg}")
 PY
 )
+    py_rc=$?
     parse_failed=0
     while IFS= read -r line; do
       [ -z "$line" ] && continue
@@ -537,6 +551,11 @@ PY
         PARSE_FAILED:*) parse_failed=1; info "lockfile parse failed: ${line#PARSE_FAILED:}" ;;
       esac
     done <<< "$py_out"
+    # python 中途崩潰（例如條目的 version 是數字）：已印出的告警上面照報，沒印到的靠保守比對補，不得當成乾淨
+    if [ "$py_rc" -ne 0 ]; then
+      parse_failed=1
+      info "lockfile parser exited $py_rc: $lock"
+    fi
     if [ "$parse_failed" -eq 1 ]; then
       _lockfile_fallback_alert "$lock" "Lockfile parse failed"
     fi
@@ -593,6 +612,11 @@ _timeout() {
   else perl -e 'alarm shift; exec @ARGV' "$secs" "$@" 2>/dev/null; fi
 }
 
+# 精簡的 Linux 沒有 shasum（它隨完整版 perl 附帶），改用 coreutils 的 sha256sum；兩者輸出格式相同。
+_sha256() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi
+}
+
 # 本輪有漏洞的 audit 結果先記在這裡，兩個迴圈跑完由 audit_flush 合併告警：同一 repo 的多個
 # worktree lockfile 相同，逐目錄告警會把真正的新告警淹沒。用檔案是因為迴圈在 pipeline 的
 # subshell 裡、變數帶不出來；每筆五欄、各以 NUL 結尾（路徑含任何字元都不會串欄）。
@@ -639,10 +663,10 @@ audit_project() {
   # npm 與 pnpm 互相蓋掉對方的快取（先跑的那個讓後跑的整整七天不掃）。
   local lock_sig=""
   case "$tool" in
-    npm)  [ -f "$project_dir/package-lock.json" ] && lock_sig=$(shasum -a 256 "$project_dir/package-lock.json" 2>/dev/null | cut -c1-16) ;;
-    pnpm) [ -f "$project_dir/pnpm-lock.yaml" ] && lock_sig=$(shasum -a 256 "$project_dir/pnpm-lock.yaml" 2>/dev/null | cut -c1-16) ;;
+    npm)  [ -f "$project_dir/package-lock.json" ] && lock_sig=$(_sha256 "$project_dir/package-lock.json" 2>/dev/null | cut -c1-16) ;;
+    pnpm) [ -f "$project_dir/pnpm-lock.yaml" ] && lock_sig=$(_sha256 "$project_dir/pnpm-lock.yaml" 2>/dev/null | cut -c1-16) ;;
   esac
-  cache_key=$(printf '%s|%s|%s' "$project_dir" "$tool" "$lock_sig" | shasum -a 256 | cut -c1-16)
+  cache_key=$(printf '%s|%s|%s' "$project_dir" "$tool" "$lock_sig" | _sha256 | cut -c1-16)
   local cache_file="$AUDIT_CACHE_DIR/$cache_key"
 
   if [ -f "$cache_file" ]; then

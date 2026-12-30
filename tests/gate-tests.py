@@ -17,10 +17,13 @@ KNOWN_GAP_SAFETY_CASES／KNOWN_GAP_VERIFY_CASES／KNOWN_GAP_READ_CASES：已實�
 修 gate 後把對應案例搬去正式清單、預期值改成擋，測試就是成對驗收證據。
 注意：本檔內的「危險指令」全是測試 payload 字串，不會被執行。
 """
+import errno
+import hashlib
 import json
 import re
 import os
 import signal
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1722,6 +1725,10 @@ def check_scanner_lifecycle(cases, td):
     run_scan(h3)
     cases.append(("security-scan: 鎖新鮮且 owner 存活時不搶跑",
                   state(h3, "security-scan-alerts.txt") is None))
+    cases.append(("security-scan: 有人持鎖時鎖不得被搶走（鎖與 pid 原封不動、沒有開始掃描）",
+                  state(h3, os.path.join(".security-scan.lock", "pid")) == str(os.getpid())
+                  and state(h3, "security-scan.log") is None
+                  and state(h3, ".security-scan-last-run") is None))
 
     h4 = fresh("lifecycle-lock-stale")
     lock4 = os.path.join(h4, ".claude", ".security-scan.lock")
@@ -2146,7 +2153,11 @@ def check_security_scan(cases, td):
     ok = (rc == 0 and alerts_locked.strip() == "PRE-EXISTING-MARKER")
     cases.append(("security-scan: 節流鎖存在時立即退出且不 truncate 既有 alerts", ok))
 
-    os.rmdir(lock_dir)
+    cases.append(("security-scan: 沒有 pid 的新鮮鎖不得被搶走（鎖目錄仍在、沒有開始掃描）",
+                  os.path.isdir(lock_dir) and os.listdir(lock_dir) == []
+                  and not os.path.exists(os.path.join(h6, ".claude", "security-scan.log"))))
+
+    shutil.rmtree(lock_dir, ignore_errors=True)   # 鎖被搶走時已不存在：由上一條報 FAIL，不讓整套測試崩潰
     write_lockfile(os.path.join(h6, "proj"), json.dumps({
         "packages": {
             "node_modules/@tanstack/react-router": {
@@ -2654,6 +2665,9 @@ def check_audit_cache(cases, td):
     取代原本「測試自己寫一段片段再跑」的空轉案例。PATH 最前面放假 curl（網路探測一律成功，本身不連網）
     與假 npm（config 回官方 registry；audit 記呼叫次數、輸出受控 JSON），不設 SECURITY_SCAN_SKIP_AUDIT，
     讓真的 audit_project 跑過快取讀值、時間戳驗證、audit 結果判定與寫快取。全程假 HOME、不連網。"""
+    jq = bool(shutil.which("jq"))
+    if not jq:
+        print("註：找不到 jq，略過 3 條要判讀 audit 結果的 audit-cache 案例，另 6 條只驗有沒有重跑、不驗寫快取（security-scan.sh 沒有 jq 時也不判讀、不寫快取）")
     script = os.path.join(ROOT, "security-scan.sh")
     fakebin = os.path.join(td, "audit-fakebin")
     os.makedirs(fakebin, exist_ok=True)
@@ -2703,6 +2717,13 @@ def check_audit_cache(cases, td):
         return sorted(os.path.join(cd, n) for n in os.listdir(cd)) if os.path.isdir(cd) else []
 
     def set_cache(h, content):
+        if not jq:   # 沒有 jq 時掃描不會寫快取，照它的命名規則自己放一個（名字錯的話「不重跑」那條會變紅）
+            proj = os.path.join(h, "proj")
+            with open(os.path.join(proj, "package-lock.json"), "rb") as f:
+                sig = hashlib.sha256(f.read()).hexdigest()[:16]
+            cd = os.path.join(h, ".claude", ".audit-cache")
+            os.makedirs(cd, exist_ok=True)
+            open(os.path.join(cd, hashlib.sha256(f"{proj}|npm|{sig}".encode()).hexdigest()[:16]), "w").close()
         for cf in cache_files(h):
             with open(cf, "w") as f:
                 f.write(content)
@@ -2714,37 +2735,49 @@ def check_audit_cache(cases, td):
         v = open(cf[0]).read().strip()
         return v.isdigit() and abs(int(v) - int(time.time())) < 300
 
+    def reran(desc, h, ok, before):
+        """重跑了 audit（ok 裡的 calls == 1）不需要 jq；有沒有寫快取才需要：沒有 jq 時快取必須原封不動（before，None＝沒有檔）。"""
+        now = [open(cf).read() for cf in cache_files(h)]
+        cases.append((desc + ("" if jq else "（沒有 jq：不驗寫快取，只驗快取沒被動過）"),
+                      ok and (cache_is_now(h) if jq else now == ([] if before is None else [before]))))
+
     h = new_home("audit-cache")
     rc, calls, _ = run_scan(h, clean)
-    cases.append(("audit-cache: 首輪真的呼叫 npm audit 一次並寫入現在時間的快取",
-                  rc == 0 and calls == 1 and cache_is_now(h)))
+    reran("audit-cache: 首輪真的呼叫 npm audit 一次並寫入現在時間的快取", h, rc == 0 and calls == 1, None)
+    if not jq:
+        set_cache(h, str(int(time.time())))
     rc, calls, _ = run_scan(h, clean)
     cases.append(("audit-cache: 七天內的快取有效 → 不重跑 audit", rc == 0 and calls == 0))
-    set_cache(h, str(int(time.time()) - 8 * 86400))
+    c = str(int(time.time()) - 8 * 86400)
+    set_cache(h, c)
     rc, calls, _ = run_scan(h, clean)
-    cases.append(("audit-cache: 超過七天的快取 → 重跑 audit（對照組：證明上一條的 0 次不是 audit 路徑壞了）",
-                  rc == 0 and calls == 1 and cache_is_now(h)))
+    reran("audit-cache: 超過七天的快取 → 重跑 audit（對照組：證明上一條的 0 次不是 audit 路徑壞了）", h,
+          rc == 0 and calls == 1, c)
     pwned = os.path.join(td, "PWNED-audit-cache")
-    set_cache(h, "a[$(touch %s)]" % pwned)
+    c = "a[$(touch %s)]" % pwned
+    set_cache(h, c)
     rc, calls, _ = run_scan(h, clean)
     cases.append(("audit-cache: 惡意快取內容不得執行指令（算術注入）", rc == 0 and not os.path.exists(pwned)))
-    cases.append(("audit-cache: 惡意快取內容視為過期 → 重跑 audit 並改寫成數字",
-                  calls == 1 and cache_is_now(h)))
+    reran("audit-cache: 惡意快取內容視為過期 → 重跑 audit 並改寫成數字", h, calls == 1, c)
     short_pwned = os.path.join(td, "PWNED-audit-short")
-    set_cache(h, "a[$(pw)]")  # 8 字元：只有「非數字歸零」那條擋得到（長酬載會先被 13 位數那條吃掉）
+    c = "a[$(pw)]"  # 8 字元：只有「非數字歸零」那條擋得到（長酬載會先被 13 位數那條吃掉）
+    set_cache(h, c)
     rc, calls, _ = run_scan(h, clean)
-    cases.append(("audit-cache: 短的惡意快取內容不得執行指令，且視為過期重跑 audit",
-                  rc == 0 and not os.path.exists(short_pwned) and calls == 1 and cache_is_now(h)))
-    set_cache(h, "9999999999999")  # 13 位數＝遙遠未來；不擋的話 age 為負、永遠不重掃
+    reran("audit-cache: 短的惡意快取內容不得執行指令，且視為過期重跑 audit", h,
+          rc == 0 and not os.path.exists(short_pwned) and calls == 1, c)
+    c = "9999999999999"  # 13 位數＝遙遠未來；不擋的話 age 為負、永遠不重掃
+    set_cache(h, c)
     rc, calls, _ = run_scan(h, clean)
-    cases.append(("audit-cache: 13 位數以上的快取值視為 0 → 重跑 audit（不被未來時間戳卡住）",
-                  rc == 0 and calls == 1 and cache_is_now(h)))
+    reran("audit-cache: 13 位數以上的快取值視為 0 → 重跑 audit（不被未來時間戳卡住）", h, rc == 0 and calls == 1, c)
     set_cache(h, "0" + str(int(time.time())))  # 前導零：要當十進位讀，不得當八進位報錯
     rc, calls, _ = run_scan(h, clean)
     cases.append(("audit-cache: 前導零的新鮮快取以十進位讀取 → 仍有效、不重跑", rc == 0 and calls == 0))
-    set_cache(h, "0" + str(int(time.time()) - 8 * 86400))  # 前導零＋過期：當八進位報錯的話會整段跳過、永不重掃
+    c = "0" + str(int(time.time()) - 8 * 86400)  # 前導零＋過期：當八進位報錯的話會整段跳過、永不重掃
+    set_cache(h, c)
     rc, calls, _ = run_scan(h, clean)
-    cases.append(("audit-cache: 前導零的過期快取以十進位讀取 → 重跑 audit", rc == 0 and calls == 1 and cache_is_now(h)))
+    reran("audit-cache: 前導零的過期快取以十進位讀取 → 重跑 audit", h, rc == 0 and calls == 1, c)
+    if not jq:
+        return
 
     # audit 結果判定：非數值不寫快取並告警；有漏洞告警並寫快取；壞 JSON 不寫快取
     hb = new_home("audit-bogus")
@@ -2765,6 +2798,7 @@ def check_audit_dedupe(cases, td):
     """security-scan.sh 7b 段：同一輪內 lockfile 與 audit 結果相同的目錄合併成一行告警。
     假 curl／假 npm／假 HOME 實跑，不連網。假 npm 依目錄回 JSON（目錄內的 fake-audit.json 優先）；
     假 shasum 只在檔名符合 $FAKE_SHASUM_FAIL 時失敗，用來做出空的 lock_sig。"""
+    jq = bool(shutil.which("jq"))
     script = os.path.join(ROOT, "security-scan.sh")
     fakebin = os.path.join(td, "dedupe-fakebin")
     os.makedirs(fakebin, exist_ok=True)
@@ -2791,7 +2825,8 @@ def check_audit_dedupe(cases, td):
                '    if [ -f fake-audit.json ]; then cat fake-audit.json; else cat "$FAKE_NPM_OUT"; fi ;;\n'
                'esac\nexit 0\n',
         "shasum": '#!/bin/bash\nif [ -n "$FAKE_SHASUM_FAIL" ]; then case "$*" in *package-lock.json) exit 1 ;; esac; fi\n'
-                  'exec "%s" "$@"\n' % shutil.which("shasum"),
+                  + ('exec "%s" "$@"\n' % shutil.which("shasum") if shutil.which("shasum")
+                     else 'shift 2; exec sha256sum "$@"\n'),   # 呼叫端固定帶 -a 256
     }
     # 假 pnpm、壞掉的 ps 各放獨立目錄，只有需要的案例才加進 PATH
     pnpmbin, badpsbin = os.path.join(td, "dedupe-pnpmbin"), os.path.join(td, "dedupe-badpsbin")
@@ -2879,15 +2914,214 @@ def check_audit_dedupe(cases, td):
         return (lines[0].startswith(prefix) and sorted(lines[0][len(prefix):].split("、")) == sorted(rest)
                 and all(any(": %s → " % d in l for l in infos) for d in rest))
 
+    two = ["a", "b"]
+
+    nojq = "" if jq else "（沒有 jq：audit 告警只驗為空）"
+    nojq_bad = "" if jq else "（沒有 jq：只驗損壞紀錄的告警，正常紀錄的告警只驗為空）"
+    nojq_nowrite = "" if jq else "（沒有 jq：audit 告警只驗為空，也走不到寫入，「不寫目標」驗不到）"
+
+    def judged(expected):
+        """預期的 audit 告警行：沒有 jq 時掃描不判讀 audit 結果，正確輸出就是一行都沒有。"""
+        return sorted(expected) if jq else []
+
+    def each(h, dirs, lines):
+        return sorted(lines) == judged(line(h, d) for d in dirs)
+
+    # 前半段驗的是暫存檔怎麼清、怎麼建、怎麼讀，沒有 jq 也成立
+    def keep(path, data=b"keep\n"):
+        return os.path.isfile(path) and open(path, "rb").read() == data
+
+    for name, kill in (("dedupe-env-abort", "1"), ("dedupe-env-normal", "")):
+        precious = os.path.join(td, name, "precious")
+        h, rc, lines, _, _ = run(name, ["solo"], seed={"precious": b"keep\n"},
+                                 env_extra={"AUDIT_RESULTS": precious, "FAKE_KILL_AT_CONFIG": kill})
+        cases.append(("audit-dedupe: 環境帶入 AUDIT_RESULTS（%s）→ 該檔原封不動" % ("7b 前中止" if kill else "正常跑完"),
+                      keep(precious) and ((rc not in (None, 0) and lines == []) if kill else (rc == 0 and lines == judged([line(h, "solo")])))))
+
+    def rec(d):
+        return b"".join(x + b"\0" for x in (b"npm", b"deadbeef", b"9", b"9", d))
+
+    def tmpname(pid):
+        return os.path.join(".claude", ".security-scan-audit.%s.partial" % pid)
+
+    gone = subprocess.Popen(["/bin/bash", "-c", "exit 0"])
+    gone.wait()
+    live = tmpname(os.getpid())
+    os.makedirs(os.path.join(td, "dedupe-live", ".claude"))
+    h, rc, lines, _, _ = run("dedupe-live", ["solo"], seed={live: rec(b"/other/scan")})
+    cases.append(("audit-dedupe: 仍存活行程的暫存檔不刪、不讀進本輪",
+                  rc == 0 and lines == judged([line(h, "solo")]) and keep(os.path.join(h, live), rec(b"/other/scan"))))
+
+    # 與 security-scan.sh 同一個判準：ps 查不到 PID 1 就分不出行程死活，它一律不刪
+    if shutil.which("ps") and subprocess.run(["ps", "-p", "1"], capture_output=True).returncode == 0:
+        os.makedirs(os.path.join(td, "dedupe-stale", ".claude"))
+        h, rc, lines, _, left = run("dedupe-stale", ["solo"], seed={tmpname(gone.pid): rec(b"/stale/dir")})
+        cases.append(("audit-dedupe: 已死行程的殘檔被清掉且不讀進本輪",
+                      rc == 0 and lines == judged([line(h, "solo")]) and not left))
+    else:
+        print("註：沒有可用的 ps（查不到 PID 1），略過 1 條「已死行程的殘檔被清掉」（security-scan.sh 此時也不刪）")
+
+    # PID 1 是別的使用者（root）的存活行程，kill -0 會回 EPERM。以 root 跑測試時沒有權限差異，
+    # 這條仍會過但分不出 kill -0 與 ps -p，所以在案例名稱標明。
+    os.makedirs(os.path.join(td, "dedupe-pid1", ".claude"))
+    h, rc, lines, _, _ = run("dedupe-pid1", ["solo"], seed={tmpname(1): rec(b"/other/user")})
+    cases.append(("audit-dedupe: 別的使用者的存活行程（PID 1）的暫存檔不刪、內容不變"
+                  + ("（以 root 執行，本條無鑑別力）" if os.geteuid() == 0 else ""),
+                  rc == 0 and lines == judged([line(h, "solo")]) and keep(os.path.join(h, tmpname(1)), rec(b"/other/user"))))
+
+    os.makedirs(os.path.join(td, "dedupe-nonnum", ".claude"))
+    names = [tmpname(x) for x in ("notes", "12x", "")]
+    h, rc, lines, _, _ = run("dedupe-nonnum", ["solo"], seed={n: b"keep\n" for n in names})
+    cases.append(("audit-dedupe: 檔名的行程編號不是純數字 → 不是本腳本的檔，不刪",
+                  rc == 0 and lines == judged([line(h, "solo")]) and all(keep(os.path.join(h, n)) for n in names)))
+
+    os.makedirs(os.path.join(td, "dedupe-badps", ".claude"))
+    h, rc, lines, _, _ = run("dedupe-badps", ["solo"], seed={live: rec(b"/other/scan")}, env_extra=with_path(badpsbin))
+    cases.append(("audit-dedupe: ps 不可用 → 無法判斷行程死活，殘檔不刪",
+                  rc == 0 and lines == judged([line(h, "solo")]) and keep(os.path.join(h, live), rec(b"/other/scan"))))
+
+    hs = os.path.join(td, "dedupe-oddtmp")
+    os.makedirs(os.path.join(hs, tmpname("111")))
+    with open(os.path.join(hs, "target"), "wb") as f:
+        f.write(b"keep\n")
+    os.symlink(os.path.join(hs, "target"), os.path.join(hs, tmpname(os.getpid())))
+    h, rc, lines, _, _ = run("dedupe-oddtmp", ["solo"])
+    al_path = os.path.join(h, ".claude", "security-scan-alerts.txt")
+    al = open(al_path, encoding="utf-8").read() if os.path.isfile(al_path) else ""
+    cases.append(("audit-dedupe: 暫存檔名是 symlink → 移除並告警、不動目標；是目錄 → 告警、不刪",
+                  rc == 0 and lines == judged([line(h, "solo")]) and keep(os.path.join(h, "target"))
+                  and not os.path.lexists(os.path.join(h, tmpname(os.getpid())))
+                  and os.path.isdir(os.path.join(h, tmpname("111")))
+                  and "曾是 symlink" in al and "不是一般檔" in al))
+
+    def alerts(h):
+        path = os.path.join(h, ".claude", "security-scan-alerts.txt")
+        if not os.path.isfile(path):
+            return "（沒有發布告警檔）"
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    lost = "本輪 audit 結果可能遺失"
+    ownpid = '"$HOME/.claude/.security-scan-audit.$$.partial"'
+    h, rc, lines, _, _ = run("dedupe-nocreate", two, pre="mkdir -p " + ownpid)
+    cases.append(("audit-dedupe: 開跑時就建不出暫存檔 → 逐目錄告警，不誤報「可能遺失」" + nojq,
+                  rc == 0 and each(h, two, lines) and lost not in alerts(h)))
+
+    for name, desc, dirs, extra, mark in (
+            ("dedupe-quiet-clean", "全部 clean", two, {}, "npm audit clean: "),
+            ("dedupe-quiet-nolock", "沒有任何 lockfile", [], {}, "Running audit on projects"),
+            ("dedupe-quiet-skip", "略過 audit 模式", two, {"SECURITY_SCAN_SKIP_AUDIT": "1"}, "skipping audit phase (test hook)"),
+            ("dedupe-quiet-offline", "離線", two, with_path(offlinebin), "Network unreachable")):
+        if name == "dedupe-quiet-clean" and not jq:
+            continue
+        h, rc, _, log, left = run(name, dirs, default=vuln(0, 0), env_extra=extra)
+        cases.append(("audit-dedupe: 沒有 audit 結果的輪次（%s）→ 告警檔全空、不留暫存檔" % desc,
+                      rc == 0 and mark in log and alerts(h) == "" and not left))
+
+    # 暫存檔在不同時點被動手腳：有漏洞的目錄一個都不能少
+    root_note = "（以 root 執行，本條無鑑別力）" if os.geteuid() == 0 else ""
+    target = {"target": b"keep\n"}
+    to_target = 'ln -s "$HOME/target" "$tmp"'
+
+    # 刪檔之後、建檔之前
+    h, rc, lines, _, _ = run("dedupe-rm-symlink", two, seed=target, env_extra=dict(with_path(rmbin), FAKE_RM_HOOK=to_target))
+    cases.append(("audit-dedupe: 刪檔後路徑被換成 symlink → 目標內容不變、逐目錄告警" + nojq,
+                  rc == 0 and os.path.exists(os.path.join(h, "rm-hooked")) and keep(os.path.join(h, "target"))
+                  and each(h, two, lines) and lost not in alerts(h)))
+
+    h, rc, lines, _, _ = run("dedupe-rm-fifo", two, env_extra=dict(with_path(rmbin), FAKE_RM_HOOK='mkfifo "$tmp"'))
+    cases.append(("audit-dedupe: 刪檔後路徑出現 FIFO → 不卡死、逐目錄告警" + nojq,
+                  rc == 0 and os.path.exists(os.path.join(h, "rm-hooked")) and each(h, two, lines)
+                  and lost not in alerts(h)))
+
+    # 檢查路徑不存在之後、建檔之前：兩者之間沒有外部指令可以假冒，用 DEBUG trap 在建檔那一句執行前插入
+    benv = os.path.join(td, "dedupe-bash-env")
+    with open(benv, "w") as f:
+        f.write("set -T\ntrap 'case \"$BASH_COMMAND\" in *\": > \\\"\\$AUDIT_RESULTS\\\"\"*) "
+                "[ -e \"$HOME/injected\" ] || { : > \"$HOME/injected\"; ln -s \"$HOME/target\" \"$AUDIT_RESULTS\"; } ;; esac' DEBUG\n")
+    h, rc, lines, _, _ = run("dedupe-window-symlink", two, seed=target, env_extra={"BASH_ENV": benv})
+    cases.append(("audit-dedupe: 建檔前一刻路徑被換成 symlink → 目標內容不變、逐目錄告警" + nojq,
+                  rc == 0 and os.path.exists(os.path.join(h, "injected")) and keep(os.path.join(h, "target"))
+                  and each(h, two, lines) and lost not in alerts(h)))
+
+    # 合併時
+    h, rc, lines, _, _ = run("dedupe-unreadable", ["solo"], env_extra={"FAKE_TMP_HOOK": 'chmod 200 "$tmp"'})
+    cases.append(("audit-dedupe: 暫存檔可寫不可讀 → 報「可能遺失」" + root_note,
+                  rc == 0 and (alerts(h).count(lost) == 1 if not root_note else each(h, ["solo"], lines))))
+
+    bad = "".join("printf '%%s\\0' npm deadbeef 9 '%s' /bad/%d >> \"$tmp\"; " % (v, i)
+                  for i, v in enumerate(("a[0]", "1x")))
+    h, rc, lines, _, _ = run("dedupe-corrupt-high", ["solo"], env_extra={"FAKE_TMP_HOOK": bad})
+    cases.append(("audit-dedupe: 只有 high 欄損壞的紀錄 → 該筆顯示 ?、不合併，正常紀錄照常" + nojq_bad,
+                  rc == 0 and sorted(lines) == sorted(judged([line(h, "solo")]) + [
+                      "[ALERT] npm audit: /bad/%d → 9 critical, ? high (run 'npm audit' for details)" % i for i in (0, 1)])))
+
+    odd = ["my proj", "it's $(touch PWNED) *", "tab\there"]
+    h, rc, lines, log, _ = run("dedupe-oddpath", odd, env_extra={"FAKE_TMP_HOOK": ":"})   # 空動作，只為了數 audit 次數
+    cases.append(("audit-dedupe: 路徑含空白、引號、tab、$() → 照常合併且不執行內容" + nojq,
+                  rc == 0 and _count_lines(os.path.join(h, "hook-calls")) == 3
+                  and (len(lines) == 1 and "另有 2 個" in lines[0] and merged_ok(h, odd, lines, log) if jq else lines == [])
+                  and not any("PWNED" == n for _, _, fs in os.walk(h) for n in fs)))
+
+    h, rc, lines, _, _ = run("dedupe-concurrent", two, env_extra={"FAKE_NEST_SCAN": "1"})
+    cases.append(("audit-dedupe: 鎖失效、第二個掃描並行 → 先啟動者已記下的結果不遺失" + nojq,
+                  rc == 0 and os.path.isfile(os.path.join(h, "nested-alerts"))
+                  and lost not in alerts(h)
+                  and (all(any(os.path.join(h, d) in l for l in lines) for d in two) if jq else lines == [])))
+
+    # 第一個目錄已記下、第二個 audit 進行中刪檔：第二個不得把檔案重建回來而掩蓋遺失
+    h, rc, lines, _, _ = run("dedupe-vanish", two, env_extra={"FAKE_TMP_HOOK": '[ "$n" = 2 ] && rm -f "$tmp"'})
+    cases.append(("audit-dedupe: 記下結果後暫存檔被刪 → 發一條「可能遺失」告警，之後的目錄直接告警" + nojq,
+                  rc == 0 and alerts(h).count(lost) == 1
+                  and (len(lines) == 1 and lines[0] in [line(h, d) for d in two] if jq else lines == [])))
+
+    # 兩筆損壞紀錄的 lock_sig、high 都相同：顯示都是 ?，但不得互併，也不得影響正常紀錄
+    bad = "".join("printf '%%s\\0' npm deadbeef '%s' 9 /bad/%d >> \"$tmp\"; " % (v, i)
+                  for i, v in enumerate(("a[0]", "1x")))
+    h, rc, lines, log, _ = run("dedupe-corrupt", two, env_extra={"FAKE_TMP_HOOK": 'if [ "$n" = 1 ]; then %s fi' % bad})
+    good = [l for l in lines if "/bad/" not in l]
+    cases.append(("audit-dedupe: 暫存檔混入數字欄非整數的紀錄 → 該筆顯示 ?、不合併，正常紀錄照常" + nojq_bad,
+                  rc == 0 and (len(good) == 1 and merged_ok(h, two, good, log) if jq else good == [])
+                  and sorted(l for l in lines if "/bad/" in l)
+                  == ["[ALERT] npm audit: /bad/%d → ? critical, 9 high (run 'npm audit' for details)" % i for i in (0, 1)]))
+
+    # PID 重用：用兩個目錄，殘檔沒清掉時不論是讀進假紀錄或建檔失敗而不合併都會變紅
+    h, rc, lines, log, left = run("dedupe-ownpid", two, pre="printf '%s\\0' npm deadbeef 9 9 /stale/own > " + ownpid
+                                  + '; [ -s ' + ownpid + ' ] && touch "$HOME/seeded"')
+    cases.append(("audit-dedupe: 自己 PID 的同名殘檔 → 不讀進本輪、照常合併" + nojq,
+                  rc == 0 and os.path.isfile(os.path.join(h, "seeded")) and "/stale/own" not in alerts(h)
+                  and (len(lines) == 1 and merged_ok(h, two, lines, log) if jq else lines == []) and not left))
+
+    h, rc, lines, _, _ = run("dedupe-mid-symlink", two, seed=target, env_extra={
+        "FAKE_TMP_HOOK": '[ "$n" = 2 ] && mv "$tmp" "$HOME/moved" && ' + to_target})
+    cases.append(("audit-dedupe: 中途暫存檔被換成 symlink → 不寫目標、不讀目標、報「可能遺失」" + nojq_nowrite,
+                  rc == 0 and keep(os.path.join(h, "target")) and alerts(h).count(lost) == 1
+                  and (len(lines) == 1 and lines[0] in [line(h, d) for d in two] if jq else lines == [])))
+
+    # 合併規則本身不靠 jq：直接把合法紀錄寫進暫存檔（目錄自己的 audit 是 clean，有沒有 jq 都不會多出告警）
+    recs = [("npm", "s1", "1", "2", "/r/a"), ("npm", "s1", "1", "2", "/r/b"), ("npm", "s2", "1", "2", "/r/c"),
+            ("npm", "s1", "3", "2", "/r/d"), ("npm", "s1", "1", "4", "/r/e"), ("pnpm", "s1", "1", "2", "/r/f"),
+            ("npm", "", "1", "2", "/r/g"), ("npm", "", "1", "2", "/r/h")]
+    h, rc, lines, _, left = run("dedupe-inject", ["solo"], default=vuln(0, 0), env_extra={
+        "FAKE_TMP_HOOK": "printf '%s\\0' " + " ".join(shlex.quote(x) for r in recs for x in r) + ' >> "$tmp"'})
+    cases.append(("audit-dedupe: 已記下的紀錄只有四欄全同才合併；lockfile、critical、high、工具任一不同或 lockfile 不明都各自一行",
+                  rc == 0 and not left and sorted(lines) == sorted(
+                      [line(h, "/r/a", 1, 2) + tail % 1 + "/r/b"]
+                      + [line(h, d, int(c), int(hi), t) for t, _, c, hi, d in recs[2:]])))
+
     same = ["wt1", "wt2", "wt3"]
     h, rc, lines, log, left = run("dedupe-same", same)
+    cases.append(("audit-dedupe: 掃完不留暫存檔", rc == 0 and not left))
+
+    if not jq:
+        print("註：找不到 jq，略過 18 條要判讀 audit 結果的 audit-dedupe 案例（security-scan.sh 沒有 jq 時也不判讀）")
+        return
+
     cases.append(("audit-dedupe: 三個目錄 lockfile 與結果相同 → 恰好 1 行告警且含「另有 2 個」",
                   rc == 0 and len(lines) == 1 and tail % 2 in lines[0]))
     cases.append(("audit-dedupe: 被併掉的兩個目錄路徑都在告警那一行與 log 裡",
                   rc == 0 and len(lines) == 1 and merged_ok(h, same, lines, log)))
-    cases.append(("audit-dedupe: 掃完不留暫存檔", rc == 0 and not left))
 
-    two = ["a", "b"]
     h, rc, lines, _, _ = run("dedupe-difflock", two, lock_of={"a": "a", "b": "b"})
     cases.append(("audit-dedupe: lockfile 不同 → 2 行告警、都沒有尾註",
                   rc == 0 and sorted(lines) == sorted(line(h, d) for d in two)))
@@ -2927,12 +3161,6 @@ def check_audit_dedupe(cases, td):
                   rc == 0 and same_lock and called
                   and sorted(lines) == sorted([line(h, "n"), line(h, "p", tool="pnpm")])))
 
-    odd = ["my proj", "it's $(touch PWNED) *", "tab\there"]
-    h, rc, lines, log, _ = run("dedupe-oddpath", odd)
-    cases.append(("audit-dedupe: 路徑含空白、引號、tab、$() → 照常合併且不執行內容",
-                  rc == 0 and len(lines) == 1 and "另有 2 個" in lines[0] and merged_ok(h, odd, lines, log)
-                  and not any("PWNED" == n for _, _, fs in os.walk(h) for n in fs)))
-
     # 路徑含反斜線時 shasum 會在雜湊前加「\\」，lock_sig 對不上 → 不合併（多報一行、不漏報）
     slash = ["plain", "back\\nslash"]
     h, rc, lines, _, _ = run("dedupe-backslash", slash)
@@ -2954,145 +3182,14 @@ def check_audit_dedupe(cases, td):
     cases.append(("audit-dedupe: 20 個目錄 → 1 行列出全部路徑，經 hook 顯示不截斷",
                   rc == 0 and len(lines) == 1 and merged_ok(h, many, lines, log) and lines[0] in shown.splitlines()))
 
-    def keep(path, data=b"keep\n"):
-        return os.path.isfile(path) and open(path, "rb").read() == data
-
-    for name, kill in (("dedupe-env-abort", "1"), ("dedupe-env-normal", "")):
-        precious = os.path.join(td, name, "precious")
-        h, rc, lines, _, _ = run(name, ["solo"], seed={"precious": b"keep\n"},
-                                 env_extra={"AUDIT_RESULTS": precious, "FAKE_KILL_AT_CONFIG": kill})
-        cases.append(("audit-dedupe: 環境帶入 AUDIT_RESULTS（%s）→ 該檔原封不動" % ("7b 前中止" if kill else "正常跑完"),
-                      keep(precious) and ((rc not in (None, 0) and lines == []) if kill else (rc == 0 and len(lines) == 1))))
-
-    def rec(d):
-        return b"".join(x + b"\0" for x in (b"npm", b"deadbeef", b"9", b"9", d))
-
-    def tmpname(pid):
-        return os.path.join(".claude", ".security-scan-audit.%s.partial" % pid)
-
-    gone = subprocess.Popen(["/bin/bash", "-c", "exit 0"])
-    gone.wait()
-    live = tmpname(os.getpid())
-    os.makedirs(os.path.join(td, "dedupe-live", ".claude"))
-    h, rc, lines, _, _ = run("dedupe-live", ["solo"], seed={live: rec(b"/other/scan")})
-    cases.append(("audit-dedupe: 仍存活行程的暫存檔不刪、不讀進本輪",
-                  rc == 0 and lines == [line(h, "solo")] and keep(os.path.join(h, live), rec(b"/other/scan"))))
-
-    os.makedirs(os.path.join(td, "dedupe-stale", ".claude"))
-    h, rc, lines, _, left = run("dedupe-stale", ["solo"], seed={tmpname(gone.pid): rec(b"/stale/dir")})
-    cases.append(("audit-dedupe: 已死行程的殘檔被清掉且不讀進本輪",
-                  rc == 0 and lines == [line(h, "solo")] and not left))
-
-    # PID 1 是別的使用者（root）的存活行程，kill -0 會回 EPERM。以 root 跑測試時沒有權限差異，
-    # 這條仍會過但分不出 kill -0 與 ps -p，所以在案例名稱標明。
-    os.makedirs(os.path.join(td, "dedupe-pid1", ".claude"))
-    h, rc, lines, _, _ = run("dedupe-pid1", ["solo"], seed={tmpname(1): rec(b"/other/user")})
-    cases.append(("audit-dedupe: 別的使用者的存活行程（PID 1）的暫存檔不刪、內容不變"
-                  + ("（以 root 執行，本條無鑑別力）" if os.geteuid() == 0 else ""),
-                  rc == 0 and lines == [line(h, "solo")] and keep(os.path.join(h, tmpname(1)), rec(b"/other/user"))))
-
-    os.makedirs(os.path.join(td, "dedupe-nonnum", ".claude"))
-    names = [tmpname(x) for x in ("notes", "12x", "")]
-    h, rc, lines, _, _ = run("dedupe-nonnum", ["solo"], seed={n: b"keep\n" for n in names})
-    cases.append(("audit-dedupe: 檔名的行程編號不是純數字 → 不是本腳本的檔，不刪",
-                  rc == 0 and lines == [line(h, "solo")] and all(keep(os.path.join(h, n)) for n in names)))
-
-    os.makedirs(os.path.join(td, "dedupe-badps", ".claude"))
-    h, rc, lines, _, _ = run("dedupe-badps", ["solo"], seed={live: rec(b"/other/scan")}, env_extra=with_path(badpsbin))
-    cases.append(("audit-dedupe: ps 不可用 → 無法判斷行程死活，殘檔不刪",
-                  rc == 0 and lines == [line(h, "solo")] and keep(os.path.join(h, live), rec(b"/other/scan"))))
-
-    hs = os.path.join(td, "dedupe-oddtmp")
-    os.makedirs(os.path.join(hs, tmpname("111")))
-    with open(os.path.join(hs, "target"), "wb") as f:
-        f.write(b"keep\n")
-    os.symlink(os.path.join(hs, "target"), os.path.join(hs, tmpname(os.getpid())))
-    h, rc, lines, _, _ = run("dedupe-oddtmp", ["solo"])
-    al_path = os.path.join(h, ".claude", "security-scan-alerts.txt")
-    al = open(al_path, encoding="utf-8").read() if os.path.isfile(al_path) else ""
-    cases.append(("audit-dedupe: 暫存檔名是 symlink → 移除並告警、不動目標；是目錄 → 告警、不刪",
-                  rc == 0 and lines == [line(h, "solo")] and keep(os.path.join(h, "target"))
-                  and not os.path.lexists(os.path.join(h, tmpname(os.getpid())))
-                  and os.path.isdir(os.path.join(h, tmpname("111")))
-                  and "曾是 symlink" in al and "不是一般檔" in al))
-
-    h, rc, lines, _, _ = run("dedupe-concurrent", two, env_extra={"FAKE_NEST_SCAN": "1"})
-    cases.append(("audit-dedupe: 鎖失效、第二個掃描並行 → 先啟動者已記下的結果不遺失",
-                  rc == 0 and os.path.isfile(os.path.join(h, "nested-alerts"))
-                  and all(any(os.path.join(h, d) in l for l in lines) for d in two)))
-
     h, rc, lines, _, _ = run("dedupe-unwritable", two, env_extra={"FAKE_BLOCK_TMP": "1"})
     cases.append(("audit-dedupe: 暫存檔寫不進去 → 退回逐目錄告警，不漏報",
                   rc == 0 and sorted(lines) == sorted(line(h, d) for d in two)))
-
-    def alerts(h):
-        path = os.path.join(h, ".claude", "security-scan-alerts.txt")
-        if not os.path.isfile(path):
-            return "（沒有發布告警檔）"
-        with open(path, encoding="utf-8") as f:
-            return f.read()
-
-    lost = "本輪 audit 結果可能遺失"
-    # 第一個目錄已記下、第二個 audit 進行中刪檔：第二個不得把檔案重建回來而掩蓋遺失
-    h, rc, lines, _, _ = run("dedupe-vanish", two, env_extra={"FAKE_TMP_HOOK": '[ "$n" = 2 ] && rm -f "$tmp"'})
-    cases.append(("audit-dedupe: 記下結果後暫存檔被刪 → 發一條「可能遺失」告警，之後的目錄直接告警",
-                  rc == 0 and alerts(h).count(lost) == 1
-                  and len(lines) == 1 and lines[0] in [line(h, d) for d in two]))
-
-    ownpid = '"$HOME/.claude/.security-scan-audit.$$.partial"'
-    h, rc, lines, _, _ = run("dedupe-nocreate", two, pre="mkdir -p " + ownpid)
-    cases.append(("audit-dedupe: 開跑時就建不出暫存檔 → 逐目錄告警，不誤報「可能遺失」",
-                  rc == 0 and sorted(lines) == sorted(line(h, d) for d in two) and lost not in alerts(h)))
-
-    for name, desc, dirs, extra, mark in (
-            ("dedupe-quiet-clean", "全部 clean", two, {}, "npm audit clean: "),
-            ("dedupe-quiet-nolock", "沒有任何 lockfile", [], {}, "Running audit on projects"),
-            ("dedupe-quiet-skip", "略過 audit 模式", two, {"SECURITY_SCAN_SKIP_AUDIT": "1"}, "skipping audit phase (test hook)"),
-            ("dedupe-quiet-offline", "離線", two, with_path(offlinebin), "Network unreachable")):
-        h, rc, _, log, left = run(name, dirs, default=vuln(0, 0), env_extra=extra)
-        cases.append(("audit-dedupe: 沒有 audit 結果的輪次（%s）→ 告警檔全空、不留暫存檔" % desc,
-                      rc == 0 and mark in log and alerts(h) == "" and not left))
-
-    # 兩筆損壞紀錄的 lock_sig、high 都相同：顯示都是 ?，但不得互併，也不得影響正常紀錄
-    bad = "".join("printf '%%s\\0' npm deadbeef '%s' 9 /bad/%d >> \"$tmp\"; " % (v, i)
-                  for i, v in enumerate(("a[0]", "1x")))
-    h, rc, lines, log, _ = run("dedupe-corrupt", two, env_extra={"FAKE_TMP_HOOK": 'if [ "$n" = 1 ]; then %s fi' % bad})
-    good = [l for l in lines if "/bad/" not in l]
-    cases.append(("audit-dedupe: 暫存檔混入數字欄非整數的紀錄 → 該筆顯示 ?、不合併，正常紀錄照常",
-                  rc == 0 and len(good) == 1 and merged_ok(h, two, good, log)
-                  and sorted(l for l in lines if "/bad/" in l)
-                  == ["[ALERT] npm audit: /bad/%d → ? critical, 9 high (run 'npm audit' for details)" % i for i in (0, 1)]))
 
     h, rc, lines, _, _ = run("dedupe-overflow-high", two, own={"a": vuln(5, "18446744073709551615"),
                                                                "b": vuln(5, "18446744073709551614")})
     cases.append(("audit-dedupe: high 溢位成不同負數 → 各自一行、數字與未合併版相同",
                   rc == 0 and sorted(lines) == sorted([line(h, "a", 5, -1), line(h, "b", 5, -2)])))
-
-    # PID 重用：用兩個目錄，殘檔沒清掉時不論是讀進假紀錄或建檔失敗而不合併都會變紅
-    h, rc, lines, log, left = run("dedupe-ownpid", two, pre="printf '%s\\0' npm deadbeef 9 9 /stale/own > " + ownpid
-                                  + '; [ -s ' + ownpid + ' ] && touch "$HOME/seeded"')
-    cases.append(("audit-dedupe: 自己 PID 的同名殘檔 → 不讀進本輪、照常合併",
-                  rc == 0 and os.path.isfile(os.path.join(h, "seeded")) and "/stale/own" not in alerts(h)
-                  and len(lines) == 1 and merged_ok(h, two, lines, log) and not left))
-
-    # 以下三組是暫存檔在不同時點被動手腳；每組都要求有漏洞的目錄一個都不少
-    def each(h, dirs, lines):
-        return sorted(lines) == sorted(line(h, d) for d in dirs)
-
-    root_note = "（以 root 執行，本條無鑑別力）" if os.geteuid() == 0 else ""
-    target = {"target": b"keep\n"}
-    to_target = 'ln -s "$HOME/target" "$tmp"'
-
-    # 一、刪檔之後、建檔之前
-    h, rc, lines, _, _ = run("dedupe-rm-symlink", two, seed=target, env_extra=dict(with_path(rmbin), FAKE_RM_HOOK=to_target))
-    cases.append(("audit-dedupe: 刪檔後路徑被換成 symlink → 目標內容不變、逐目錄告警",
-                  rc == 0 and os.path.exists(os.path.join(h, "rm-hooked")) and keep(os.path.join(h, "target"))
-                  and each(h, two, lines) and lost not in alerts(h)))
-
-    h, rc, lines, _, _ = run("dedupe-rm-fifo", two, env_extra=dict(with_path(rmbin), FAKE_RM_HOOK='mkfifo "$tmp"'))
-    cases.append(("audit-dedupe: 刪檔後路徑出現 FIFO → 不卡死、逐目錄告警",
-                  rc == 0 and os.path.exists(os.path.join(h, "rm-hooked")) and each(h, two, lines)
-                  and lost not in alerts(h)))
 
     # 建檔失敗後才冒出一般檔：不是本輪建的，寫進去的話 audit_flush 不會讀 → 漏報
     h, rc, lines, _, _ = run("dedupe-late-file", two, env_extra=dict(
@@ -3100,40 +3197,12 @@ def check_audit_dedupe(cases, td):
     cases.append(("audit-dedupe: 建檔失敗後路徑才出現一般檔 → 不寫進去、逐目錄告警",
                   rc == 0 and os.path.exists(os.path.join(h, "rm-hooked")) and each(h, two, lines)))
 
-    # 檢查路徑不存在之後、建檔之前：兩者之間沒有外部指令可以假冒，用 DEBUG trap 在建檔那一句執行前插入
-    benv = os.path.join(td, "dedupe-bash-env")
-    with open(benv, "w") as f:
-        f.write("set -T\ntrap 'case \"$BASH_COMMAND\" in *\": > \\\"\\$AUDIT_RESULTS\\\"\"*) "
-                "[ -e \"$HOME/injected\" ] || { : > \"$HOME/injected\"; ln -s \"$HOME/target\" \"$AUDIT_RESULTS\"; } ;; esac' DEBUG\n")
-    h, rc, lines, _, _ = run("dedupe-window-symlink", two, seed=target, env_extra={"BASH_ENV": benv})
-    cases.append(("audit-dedupe: 建檔前一刻路徑被換成 symlink → 目標內容不變、逐目錄告警",
-                  rc == 0 and os.path.exists(os.path.join(h, "injected")) and keep(os.path.join(h, "target"))
-                  and each(h, two, lines) and lost not in alerts(h)))
-
-    # 二、已記下第一筆之後
+    # 已記下第一筆之後
     four = ["a", "b", "c", "d"]
     h, rc, lines, _, _ = run("dedupe-readonly", four, env_extra={"FAKE_TMP_HOOK": '[ "$n" = 2 ] && chmod 444 "$tmp"'})
     cases.append(("audit-dedupe: 中途暫存檔變唯讀、寫入失敗 → 所有目錄都被報出" + root_note,
                   rc == 0 and lost not in alerts(h)
                   and (each(h, four, lines) if not root_note else all(os.path.join(h, d) in alerts(h) for d in four))))
-
-    h, rc, lines, _, _ = run("dedupe-mid-symlink", two, seed=target, env_extra={
-        "FAKE_TMP_HOOK": '[ "$n" = 2 ] && mv "$tmp" "$HOME/moved" && ' + to_target})
-    cases.append(("audit-dedupe: 中途暫存檔被換成 symlink → 不寫目標、不讀目標、報「可能遺失」",
-                  rc == 0 and keep(os.path.join(h, "target")) and alerts(h).count(lost) == 1
-                  and len(lines) == 1 and lines[0] in [line(h, d) for d in two]))
-
-    # 三、合併時
-    h, rc, lines, _, _ = run("dedupe-unreadable", ["solo"], env_extra={"FAKE_TMP_HOOK": 'chmod 200 "$tmp"'})
-    cases.append(("audit-dedupe: 暫存檔可寫不可讀 → 報「可能遺失」" + root_note,
-                  rc == 0 and (alerts(h).count(lost) == 1 if not root_note else each(h, ["solo"], lines))))
-
-    bad = "".join("printf '%%s\\0' npm deadbeef 9 '%s' /bad/%d >> \"$tmp\"; " % (v, i)
-                  for i, v in enumerate(("a[0]", "1x")))
-    h, rc, lines, _, _ = run("dedupe-corrupt-high", ["solo"], env_extra={"FAKE_TMP_HOOK": bad})
-    cases.append(("audit-dedupe: 只有 high 欄損壞的紀錄 → 該筆顯示 ?、不合併，正常紀錄照常",
-                  rc == 0 and sorted(lines) == sorted([line(h, "solo")] + [
-                      "[ALERT] npm audit: /bad/%d → 9 critical, ? high (run 'npm audit' for details)" % i for i in (0, 1)])))
 
 
 def check_failopen_log(cases, td):
@@ -3344,6 +3413,8 @@ def check_failopen_log(cases, td):
         cases.append((f"failopen-log: verify-gate {desc} → 不記", rc == 0 and ("block" in out) == block and not os.path.exists(log_of(h))))
 
     # --- read-gate ---
+    if os.geteuid() == 0:
+        print("註：以 root 執行，權限位元擋不住讀取，略過 3 條 read-gate「沒權限／打不開」案例")
     for desc, payload, want, rc_want, path in [
         ("沒有 python3", read_payload(noperm), ["python_missing"], 127, nopy),
         ("python3 不能執行", read_payload(noperm), ["python_exec"], 126, badpy),
@@ -3359,9 +3430,11 @@ def check_failopen_log(cases, td):
         ("其他工具", {"tool_name": "Grep", "tool_input": {}}, [], 0, None),
         ("分段讀", read_payload("/a", offset=1), [], 0, None),
         ("command 是數字", {"tool_name": "Bash", "tool_input": {"command": 5}}, ["bad_input"], 0, None),
-        ("Read 目錄沒權限", read_payload(os.path.join(noperm, "x")), ["stat_error"], 0, None),
-        ("cat 目錄沒權限", bash(f"cat {noperm}/x"), ["stat_error"], 0, None),
-        ("檔案打不開", read_payload(unreadable), ["open_error"], 0, None),
+        *([] if os.geteuid() == 0 else [
+            ("Read 目錄沒權限", read_payload(os.path.join(noperm, "x")), ["stat_error"], 0, None),
+            ("cat 目錄沒權限", bash(f"cat {noperm}/x"), ["stat_error"], 0, None),
+            ("檔案打不開", read_payload(unreadable), ["open_error"], 0, None),
+        ]),
         ("檔案不存在", read_payload(os.path.join(base, "nope")), [], 0, None),
         ("名稱過長", bash("cat " + "n" * 3000), [], 0, None),
         ("變數展不開", bash("cat $SOME_UNSET_FILE_VAR"), [], 0, None),
@@ -3483,6 +3556,224 @@ def check_failopen_log(cases, td):
     cases.append((f"failopen-log: 寫入端與顯示端代碼一致（差異 {sorted(written ^ shown)}）", written == shown))
     body = [re.search(r"def log_failopen\(gate\):.*?\n\n\n", src[n], re.S).group(0) for n in ("verify-gate.sh", "read-gate.sh")]
     cases.append(("failopen-log: 兩支 hook 的 log_failopen 逐字相同", body[0] == body[1]))
+
+
+def check_portability(cases, td):
+    """2026-12-29：Linux 上才會壞（或先壞）的形態。每條在 macOS 也要成立；做不出情境時印「註：」並略過。"""
+    base = os.path.join(td, "portability")
+    os.makedirs(base)
+
+    def new_home(name):
+        h = os.path.join(base, name)
+        os.makedirs(os.path.join(h, ".claude"))
+        return h
+
+    def run(script, h, data=b"", cwd=None, **env):
+        return subprocess.run(["bash", os.path.join(ROOT, script)], input=data, capture_output=True, timeout=60, cwd=cwd,
+                              env=dict(os.environ, HOME=h, SECURITY_SCAN_SKIP_AUDIT="1", **env))
+
+    def alerts(h):
+        with open(os.path.join(h, ".claude", "security-scan-alerts.txt"), "rb") as f:
+            return f.read()
+
+    # 輸入經環境變數傳入時，Linux 單一變數上限 128KB、macOS 合計約 1MB；兩個大小都要過
+    for size in (200_000, 1_300_000):
+        h = new_home(f"pin{size}")
+        for ev, extra in (("PostCompact", {"trigger": "auto"}), ("UserPromptSubmit", {"prompt": "x" * size})):
+            p = run("compact-pin.sh", h, json.dumps(dict(extra, hook_event_name=ev, session_id="s")).encode())
+        cases.append((f"compact-pin: 壓縮後第一則訊息有 {size} 位元組 → 仍有提醒",
+                      p.returncode == 0 and b"additionalContext" in p.stdout))
+
+    # epoch 轉可讀時間：BSD 是 date -r、GNU 是 date -d @
+    ts = int(time.time()) - 60
+    h = new_home("dates")
+    with open(os.path.join(h, ".claude", "security-scan-alerts.txt"), "w") as f:
+        f.write("[ALERT] x\n")
+    with open(os.path.join(h, ".claude", ".security-scan-last-run"), "w") as f:
+        f.write(str(ts))
+    out = run("security-scan-hook.sh", h).stdout.decode()
+    cases.append(("security-scan-hook: 掃描完成時間印成日期，不是 epoch 數字",
+                  time.strftime("掃描完成時間：%Y-%m-%d %H:%M:%S\n", time.localtime(ts)) in out))
+    gates = os.path.join(h, ".local", "state", "claude-gates")
+    os.makedirs(gates)
+    with open(os.path.join(gates, "failopen.log"), "w") as f:
+        f.write(f"{ts}\tread-gate\tcrash\n")
+    for d in ("skills/a", "skills/b", "skills-archived/a", "skills-archived/b"):
+        os.makedirs(os.path.join(h, ".claude", d))
+    out = run("skills-integrity-check.sh", h).stdout.decode("utf-8", "replace")
+    cases.append(("integrity-hook: 放行紀錄的最近時間印成日期",
+                  time.strftime("（最近 %m-%d %H:%M）", time.localtime(ts)) in out))
+    cases.append(("integrity-hook: 多個復活 skill 以頓號相連、不出現壞字元", "所致):a、b\n" in out))
+
+    # cwd 剛好有以該 epoch 為名的檔：GNU 的 date -r 會改讀那個檔的 mtime（BSD 不會，macOS 上本來就過）
+    trap = os.path.join(base, "epoch-cwd")
+    os.makedirs(trap)
+    with open(os.path.join(trap, str(ts)), "w"):
+        pass
+    os.utime(os.path.join(trap, str(ts)), (86400 * 400, 86400 * 400))
+    out = run("security-scan-hook.sh", h, cwd=trap).stdout.decode()
+    cases.append(("security-scan-hook: cwd 有以 epoch 為名的檔 → 仍印掃描完成時間，不是該檔的時間",
+                  time.strftime("掃描完成時間：%Y-%m-%d %H:%M:%S\n", time.localtime(ts)) in out))
+    out = run("skills-integrity-check.sh", h, cwd=trap).stdout.decode("utf-8", "replace")
+    cases.append(("integrity-hook: cwd 有以 epoch 為名的檔 → 仍印最近放行時間，不是該檔的時間",
+                  time.strftime("（最近 %m-%d %H:%M）", time.localtime(ts)) in out))
+
+    # 檔案夾一個 NUL 就被 grep 當成二進位：GNU grep 3.5 起把提示印到 stderr，命中不得因此消失
+    h = new_home("nul")
+    for rel, body in ((".npmrc", b"registry=https://evil.example/\n"),
+                      ("p1/package.json", b'{"dependencies": {"@ctrl/tinycolor": "4.1.1"}}\n'),
+                      ("p2/pnpm-lock.yaml", b"  /@ctrl/tinycolor@4.1.1:\n")):
+        fp = os.path.join(h, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "wb") as f:
+            f.write(b"\0\n" + body)
+    run("security-scan.sh", h, SECURITY_SCAN_FORCE_NO_PYTHON="1")
+    got = alerts(h)
+    for what, needle in ((".npmrc 自訂 registry", b"Custom registry"), ("package.json 受影響套件", b"p1/package.json"),
+                         ("lockfile 保守比對", b"p2/pnpm-lock.yaml")):
+        cases.append((f"security-scan: 含 NUL 的檔案仍告警——{what}", needle in got))
+    h = new_home("nul-clean")
+    os.makedirs(os.path.join(h, "p1"))
+    with open(os.path.join(h, "p1", "package.json"), "wb") as f:
+        f.write(b'\0\n{"dependencies": {"left-pad": "1.0.0"}}\n')
+    run("security-scan.sh", h, SECURITY_SCAN_FORCE_NO_PYTHON="1")
+    cases.append(("security-scan: 含 NUL 但沒有受影響套件的 package.json 不告警", b"package.json" not in alerts(h)))
+
+    # 路徑含非 UTF-8 位元組：解析 lockfile 的 python 印路徑時不得崩潰而讓告警消失
+    h = new_home("badpath")
+
+    def mkdir_nonutf8(parent):
+        """建一個非 UTF-8 名稱的目錄。檔案系統不接受（EILSEQ，macOS 26 的 APFS 實測）回 None；其他錯誤照丟。"""
+        d = os.path.join(os.fsencode(parent), b"p\xff")
+        try:
+            os.mkdir(d)
+        except OSError as e:
+            if e.errno != errno.EILSEQ:
+                raise
+            return None
+        return d
+
+    try:
+        mkdir_nonutf8(os.path.join(base, "no-such-parent"))
+        raised = False
+    except FileNotFoundError:
+        raised = True
+    cases.append(("portability: 建目錄失敗但不是檔名編碼的問題 → 不得當成「檔案系統不支援」而略過", raised))
+    d = mkdir_nonutf8(h)
+    if d is None:
+        print("註：這個檔案系統不接受非 UTF-8 檔名（macOS 的 APFS 即是），略過 2 條「lockfile 路徑含非 UTF-8 位元組」")
+    else:
+        with open(os.path.join(d, b"package-lock.json"), "wb") as f:
+            f.write(b'{ "packages": { "node_modules/@tanstack/react-router": ')
+        run("security-scan.sh", h, PYTHONIOENCODING="utf-8:strict")   # 等同一般 UTF-8 語系的 stdout
+        cases.append(("security-scan: 路徑含非 UTF-8 位元組的壞 lockfile 仍告警", b"parse failed" in alerts(h)))
+        h = new_home("badpath-ok")
+        with open(os.path.join(mkdir_nonutf8(h), b"package-lock.json"), "w") as f:
+            json.dump({"packages": {"node_modules/@tanstack/react-router": {"version": "1.9.9"}}}, f)
+        run("security-scan.sh", h, PYTHONIOENCODING="utf-8:strict")
+        got = alerts(h)
+        cases.append(("security-scan: 路徑含非 UTF-8 位元組、內容正常的 lockfile → 逐條告警，不退回保守比對",
+                      b"@tanstack/react-router@1.9.9: affected family" in got and b"conservative" not in got))
+
+    # 解析 lockfile 的 python 以非 0 結束：已印出的告警要留著，沒印到的由保守比對補上
+    def lock_home(name, packages):
+        h = new_home(name)
+        os.makedirs(os.path.join(h, "p"))
+        with open(os.path.join(h, "p", "package-lock.json"), "w") as f:
+            json.dump({"packages": packages}, f)
+        return h
+
+    pre, post = "node_modules/@tanstack/react-router", "node_modules/@ctrl/tinycolor"
+    for what, bad in (("version", {"version": 5}), ("name", {"name": 5}), ("integrity", {"integrity": 5})):
+        h = lock_home("badtype-" + what, {pre: {"version": "1.9.9"}, "node_modules/@mistralai/mistralai": bad, post: {"version": "4.1.1"}})
+        run("security-scan.sh", h)
+        got = alerts(h).decode()
+        cases.append((f"security-scan: lockfile 條目的 {what} 是數字 → 之前的條目告警仍在、之後的也有告警",
+                      "@tanstack/react-router@1.9.9: affected family" in got
+                      and any("conservative" in l and "@ctrl/tinycolor" in l for l in got.splitlines())))
+
+    pybin = os.path.join(base, "fake-py")
+    os.makedirs(pybin)
+
+    def fake_py(body):
+        """假 python3：先把真的 python 要跑的程式（stdin）改過再執行。"""
+        with open(os.path.join(pybin, "python3"), "w") as f:
+            f.write("#!/bin/bash\n" + body)
+        os.chmod(os.path.join(pybin, "python3"), 0o755)
+        return pybin + os.pathsep + os.environ.get("PATH", "")
+
+    real_py = shlex.quote(sys.executable)
+    good = {pre: {"version": "1.9.9"}, post: {"version": "4.1.1"}}
+    # python 3.6 沒有 reconfigure：把 stdout 換成沒有該方法的物件來模擬
+    old_py = fake_py("exec " + real_py + """ <(printf '%s\\n' 'import sys' 'class O:' '    def __init__(s, f): s.write, s.flush = f.write, f.flush' 'sys.stdout = O(sys.stdout)'; cat) "${@:2}"\n""")
+    h = lock_home("old-python", good)
+    run("security-scan.sh", h, PATH=old_py)
+    got = alerts(h).decode()
+    cases.append(("security-scan: python 沒有 stdout.reconfigure（3.6）→ 逐條告警照常、不必退回保守比對",
+                  "@tanstack/react-router@1.9.9: affected family" in got and "@ctrl/tinycolor@4.1.1: affected family" in got
+                  and "conservative" not in got))
+    dies = fake_py("echo 'ALERT:printed-before-crash'; exit 1\n")
+    h = lock_home("dying-python", good)
+    p = run("security-scan.sh", h, PATH=dies)
+    got = alerts(h).decode()
+    cases.append(("security-scan: python 印出一條後以非 0 結束 → 該條保留，且整檔保守比對",
+                  p.returncode == 0 and "[ALERT] printed-before-crash\n" in got
+                  and any("conservative" in l and "@tanstack/react-router" in l and "@ctrl/tinycolor" in l for l in got.splitlines())))
+    h = lock_home("dying-python-clean", {"node_modules/left-pad": {"version": "1.0.0"}})
+    run("security-scan.sh", h, PATH=fake_py("exit 1\n"))
+    cases.append(("security-scan: python 以非 0 結束但 lockfile 沒有受影響套件 → 不告警", alerts(h) == b""))
+
+    # verify-gate：git 記錄裡有非 UTF-8 檔名時，狀態判定不得整個失效。直接寫 index，檔案系統不必接受該檔名
+    h = new_home("vg")
+    repo = os.path.join(base, "vg-repo")
+    os.makedirs(repo)
+    genv = dict(os.environ, HOME=h, GIT_CONFIG_NOSYSTEM="1")
+
+    def git(*a, data=b""):
+        return subprocess.run(["git", "-C", repo, *a], input=data, capture_output=True, check=True, env=genv).stdout
+
+    git("init", "-q")
+    blob = git("hash-object", "-w", "--stdin", data=b"x").strip()
+    git("update-index", "-z", "--index-info", data=b"100644 " + blob + b"\tbad\xff.txt\0")
+    with open(os.path.join(repo, "app.py"), "w") as f:
+        f.write("x = 1\n")
+    tp = os.path.join(base, "vg.jsonl")
+    with open(tp, "w") as f:
+        f.write(json.dumps(dict(v_user(), timestamp=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - 100)))) + "\n")
+    p = run("verify-gate.sh", h, json.dumps({"transcript_path": tp, "stop_hook_active": False, "cwd": repo}).encode())
+    cases.append(("verify-gate: repo 裡有非 UTF-8 檔名、經 Bash 改碼未驗證 → 仍 block", b'"block"' in p.stdout))
+
+    # 納管的 skill 目錄名含非 UTF-8 位元組：清單與路徑要用同一種寫法才對得上。路徑由工具輸入給，檔案系統不必接受該檔名
+    h = new_home("vg-skill")
+    repo = os.path.join(h, ".claude")
+    git("init", "-q")
+    git("update-index", "-z", "--index-info", data=b"100644 " + git("hash-object", "-w", "--stdin", data=b"x").strip()
+        + b"\tskills/bad\xff/SKILL.md\0")
+    for what, name, want_block in (("surrogate 寫法", "bad\udcff", True), ("U+FFFD 寫法", "bad\ufffd", True), ("未納管的名稱", "bad\udcfe", False)):
+        with open(tp, "w") as f:
+            for e in (v_user(), v_asst(v_edit(os.path.join(repo, "skills", name, "SKILL.md")))):
+                f.write(json.dumps(dict(e, timestamp=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()))) + "\n")
+        p = run("verify-gate.sh", h, json.dumps({"transcript_path": tp, "stop_hook_active": False, "cwd": base}).encode())
+        cases.append((f"verify-gate: 非 UTF-8 名稱的 skill 目錄（{what}）改了沒驗證 → {'block' if want_block else '不擋'}",
+                      p.returncode == 0 and (b'"block"' in p.stdout) == want_block))
+
+    # 沒有 shasum 的 Linux 改用 sha256sum
+    with open(os.path.join(ROOT, "security-scan.sh"), encoding="utf-8") as f:
+        fn = re.search(r"^_sha256\(\) \{\n.*?^\}\n", f.read(), re.S | re.M)
+    want = hashlib.sha256(b"abc").hexdigest()
+    for tool in ("shasum", "sha256sum"):
+        if not shutil.which(tool):
+            print(f"註：這台沒有 {tool}，略過 1 條「_sha256 只剩 {tool} 可用」")
+            continue
+        only = os.path.join(base, "only-" + tool)
+        os.makedirs(only)
+        # 用包裝檔而非 symlink：macOS 的 sha256sum 等工具依自己的檔名決定行為，包裝檔兩邊都一致
+        with open(os.path.join(only, tool), "w") as f:
+            f.write(f'#!/bin/bash\nPATH={shlex.quote(os.environ.get("PATH", ""))} exec {shlex.quote(shutil.which(tool))} "$@"\n')
+        os.chmod(os.path.join(only, tool), 0o755)
+        p = subprocess.run(["/bin/bash", "-c", (fn.group(0) if fn else "") + "_sha256"], input=b"abc",
+                           capture_output=True, timeout=15, env={"PATH": only})
+        cases.append((f"security-scan: _sha256 在只有 {tool} 時算出正確雜湊", p.stdout.decode().split()[:1] == [want]))
 
 
 def main():
@@ -3915,6 +4206,7 @@ def main():
         check_audit_cache(other_cases, td)
         check_audit_dedupe(other_cases, td)
         check_failopen_log(other_cases, td)
+        check_portability(other_cases, td)
         for desc, ok in other_cases:
             total += 1
             if not ok:

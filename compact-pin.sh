@@ -10,14 +10,16 @@
 # debt: flag 檔不做過期清理(每檔 <100B);若 .compact-flags/ 累積上百檔
 # 再加清理。
 
-INPUT=$(cat)
-export COMPACT_PIN_INPUT="$INPUT"
+# 輸入走 fd3（同其他 gate）：經環境變數傳入時，Linux 單一變數上限 128KB（macOS 約 1MB），
+# 貼一段長文字就讓 python 起不來、提醒漏掉。
+exec 3<&0
 python3 - <<'PY'
 import json, os, re, sys
 
 try:
-    data = json.loads(os.environ.get("COMPACT_PIN_INPUT", "{}"))
-except json.JSONDecodeError:
+    with os.fdopen(3, "rb") as f:
+        data = json.loads(os.fsdecode(f.read().replace(b"\0", b"")))
+except (OSError, json.JSONDecodeError):
     sys.exit(0)
 
 event = data.get("hook_event_name", "")
