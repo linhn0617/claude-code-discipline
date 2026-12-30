@@ -201,6 +201,13 @@ elif tool == "Bash":
     WRAP = r"(?:" + WRAP_OLD + r"|" + WRAP_MORE + r")"
     RM_HEAD = re.compile(r"^" + WRAP + r"(?:\S*/)?rm\s")
     RECURSIVE = re.compile(r"(?:^|\s)(-\w*[rR]|--recursive\b)")
+    # 2026-12-30 疊加:GNU rm 接受 --recursive 的任何無歧義縮寫(--r … --recursiv),
+    # 上面只認完整拼法,rm --recurs --force ~/x 放行。原 pattern 不動,只多一支聯集:
+    # 原本命中的照樣命中,新增的只有「--r 起頭、是 recursive 的前綴、後面不接字母數字或 -」的 token
+    # (rm -- --readme.txt 不算;rm -- --r 這種「-- 之後剛好是縮寫的檔名」會誤擋)。
+    # macOS 內建 rm 實測不認長選項(illegal option),這類寫法要 GNU rm 才能執行。
+    RECURSIVE = re.compile(RECURSIVE.pattern +
+                           r"|(?:^|\s)--r(?:e(?:c(?:u(?:r(?:s(?:i(?:v(?:e)?)?)?)?)?)?)?)?(?![\w-])")
     # 2026-11-17:旗標迴圈改成每個 token 只有一種讀法(原本 --x 同時符合後兩支、-c 同時
     # 符合第一與第三支,重複旗標時回溯呈指數成長)。語言不變:一串 token,每個要嘛以 - 開頭,
     # 要嘛緊跟在 -c/-C 之後——所以 -c/-C 後面「不是旗標的那一個 token」(含單獨的 -)可有可無。
@@ -228,6 +235,45 @@ elif tool == "Bash":
     WRITE_ABS = re.compile(r"^" + WRAP + r"[/~$'\"]\S*/(?:cp|mv|tee|touch|truncate|ln|dd|"
                            r"rsync|install)\b")
     WRITE_KEY = re.compile(r"cp|mv|tee|touch|truncate|ln|dd|rsync|install|sed|restore")
+    # 2026-12-30 疊加:WRITE_CMDS 的 sed 那支要求「sed 緊接的第一個旗標含 i 且 i 後是詞界」,
+    # 而且 sed 前不能有路徑,所以 sed -E -i ''、sed -e … -i ''、sed -ibak、sed -I ''(BSD)、sed --in-place、
+    # /usr/bin/sed -i、gsed -i 改受保護檔都放行(前四種在 macOS 內建 sed 上實測會改到檔;
+    # macOS 內建 sed 不認長選項,--in-place 只在 GNU sed 上能執行)。
+    # WRITE_CMDS 原文不動;這裡另外判:段首是 sed/gsed(可帶路徑與包裝詞),且它後面任一 token 是
+    # 開頭字母串含 i 或 I 的短旗標(-i、-Ei、-ibak、-I),或 --in-place 的任何縮寫(可帶 =後綴)。
+    # 這個判定跑兩遍:一遍在原本的逐段迴圈裡;一遍在迴圈之後,對「引號內的 ; | & # 與換行先遮掉」的
+    # 指令重新切段再判(原切段不看引號,sed -i '' 's|a|b|' .env、's/(a|b)/c/'、's/a/b/;s/c/d/' 的
+    # 旗標與檔名會被切到不同段,連改前就會擋的 sed -i '' 也因此放行)。
+    # 這是 regex 層的補強,不是「這一類都擋」:擋得到的寫法以 tests 裡 12-30 的案例為準,其餘不保證。
+    # 實測仍放行的例子(下列幾種在 tests 的 KNOWN_GAP;不是完整清單):
+    # (1) 決定不再補——樣式含 | 而且:整句包在 sh -c／bash -c '…' 裡又有 cd x && 或
+    #     if…then、行尾註解或前面的 heredoc 內文有撇號、反斜線續行後檔名頂格、前面有背景工作 &;perl -pi。
+    # (2) 只記錄現況、還沒決定要不要補——find -exec／xargs 帶的 sed、檔名來自變數、
+    #     指令名加反斜線、sed 的 w 指令寫檔。
+    # 實測會誤擋的(tests 標「已知誤擋」):只讀受保護檔但樣式裡有空白隔開的 -i(sed -n 's/a/ -i /p' .env)、
+    # -f 黏著的檔名含 i(sed -n -fids.sed .env);就地改一般檔但樣式提到受保護檔名
+    # (sed -E -i '' 's/copy .env to/x/' README.md);寫檔 heredoc 的內文有一行 sed -E -i '' … .env。
+    SED_HEAD = re.compile(r"^" + WRAP + r"(?:\S*/)?g?sed\s")
+    SED_INPLACE_TOK = re.compile(r"-[A-Za-z]*[iI]|"
+                                 r"--i(?:n(?:-(?:p(?:l(?:a(?:c(?:e)?)?)?)?)?)?)?(?:=.*)?$")
+
+    def sed_inplace_hit(seg):
+        """seg 的 sed 帶就地改檔旗標、且有參數是受保護檔時,回該檔名;否則 None。"""
+        toks = seg.split()
+        idx = next((i for i, t in enumerate(toks)
+                    if t.strip("'\"").lower().split("/")[-1] in ("sed", "gsed")), None)
+        if idx is None:
+            return None
+        rest = toks[idx + 1:]
+        if not any(SED_INPLACE_TOK.match(t.strip("'\"")) for t in rest):
+            return None
+        for tok in rest:
+            if tok.startswith("-"):
+                continue
+            hit = protected_file(tok)
+            if hit:
+                return hit
+        return None
     # 直譯器一行流寫檔:python3 -c "open('.env','w')..." 這類,受保護檔名不會
     # 出現在獨立 token 上,故改成「整段找受保護檔名 + 寫入意圖」才擋。
     # 只擋有寫入跡象的,純讀取的一行流(open('.env').read())仍放行。
@@ -339,6 +385,7 @@ elif tool == "Bash":
     WRITE_ABS_CI = re.compile(r"^" + WRAP_CI + r"[/~$'\"]\S*/(?i:cp|mv|tee|touch|truncate|ln|dd|"
                               r"rsync|install)\b")
     INTERP_CI = re.compile(r"^" + WRAP_CI + r"(?i:python3?|perl|ruby|node|deno)\s+-\w*[ce]\b")
+    SED_HEAD_CI = re.compile(r"^" + WRAP_CI + r"(?:\S*/)?(?i:g?sed)\s")
     FIND_HEAD_CI = re.compile(r"^" + WRAP_CI + PFX + r"(?i:g?find)(?=\s|$)")
     FIND_SHELL_HEAD_CI = re.compile(r"^" + WRAP_CI + PFX + r"(?i:(?:ba|z|k|da)?sh)\s*$")
     SEG_KEY_CI = re.compile(SEG_KEY.pattern, re.I)
@@ -771,6 +818,10 @@ elif tool == "Bash":
                 hit = protected_file(tok)
                 if hit:
                     block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
+        if "sed" in seg and SED_HEAD.search(seg):
+            hit = sed_inplace_hit(seg)
+            if hit:
+                block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
         for m in (re.finditer(r">>?[&|]?\s*(\S+)", seg) if ">" in seg else ()):
             hit = protected_file(m.group(1))
             if hit:
@@ -804,6 +855,48 @@ elif tool == "Bash":
                     hit = protected_file(tok)
                     if hit:
                         block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
+            if SED_HEAD_CI.search(seg):
+                hit = sed_inplace_hit(seg)
+                if hit:
+                    block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
+    # 2026-12-30 疊加(sed 樣式含 | 或 ; 時漏擋)。上面的逐段迴圈原文不動;這裡把
+    # 引號內(與反斜線跳脫)的 ; | & # 與換行換成 _ 之後,用同一個 SPLIT 重新切段,只跑 sed 就地改檔那一項。
+    # 只會多擋。這是簡化的引號掃描,不認註解、heredoc、$'…' 與巢狀 $( ):掃到最後引號不成對
+    # (含註解或 heredoc 內文裡的撇號造成的)就不跑(回 None),原逐段檢查的結果照舊。
+    def _mask_quoted(text):
+        out, q, i, n = [], None, 0, len(text)
+        hot = ";|&#\n"
+        while i < n:
+            c = text[i]
+            if q != "'" and c == "\\" and i + 1 < n:
+                d = text[i + 1]
+                out.append(c)
+                out.append("_" if d in hot else d)
+                i += 2
+                continue
+            if q is None:
+                if c in "'\"":
+                    q = c
+                out.append(c)
+            elif c == q:
+                q = None
+                out.append(c)
+            else:
+                out.append("_" if c in hot else c)
+            i += 1
+        return None if q else "".join(out)
+
+    _mq = _mask_quoted(cmd)
+    if _mq is not None and _mq != cmd:
+        for _raw in re.split(SPLIT, _mq):
+            seg = re.sub(r"(?:^|\s)#.*$", "", _raw).strip()
+            seg = _kw_strip(seg.lstrip("({ \t").rstrip(")} \t"))
+            if not seg:
+                continue
+            if ("sed" in seg and SED_HEAD.search(seg)) or (_ci_needed(seg) and SED_HEAD_CI.search(seg)):
+                hit = sed_inplace_hit(seg)
+                if hit:
+                    block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
     # 2026-12-21 疊加(repo review M1:rm/unlink 刪 lockfile 或 .env、git checkout 還原 lockfile
     # 都放行,效果相同的 git restore 卻擋)。上面的逐段迴圈原文不動;這裡對同一份 segments
     # 另跑一遍,只會多擋、不會少擋。指令名不分大小寫(沿用 WRAP_CI/GIT_HEAD_CI),參數照舊。

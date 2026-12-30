@@ -241,22 +241,28 @@ done
 
 # 4. npm registry hijack check
 info "Checking npm registry..."
+# 2026-12-30:registry 值可能夾帳密(https://user:pass@host/、路徑或 query 裡的
+# token),原樣印進告警會在下次開場進入對話與 log。現在兩則告警都不印值,只說去哪裡看;
+# 要不要告警的判定與改前相同(同一條管線,只把「取前三筆印出」換成「數有沒有至少一行」)。
+# 不報筆數:檔案含 NUL 或非 UTF-8 位元組時 grep／sed 的輸出行數與實際筆數對不上(改前就如此)。
+# 試過只留主機(檢查時兩次都找得到把秘密擺在主機位置的寫法,超長的值還會讓字串展開卡住),所以不解析值。
 if command -v npm >/dev/null 2>&1; then
   REG=$(npm config get registry 2>/dev/null)
   if [ "$REG" != "https://registry.npmjs.org/" ] && [ -n "$REG" ]; then
-    alert "npm registry is NOT official: $REG"
+    alert "npm registry is NOT official (值不顯示,可能含帳密;自己執行 npm config get registry 查看)"
   fi
 fi
 if [ -f "$HOME/.npmrc" ]; then
   # (2026-07-31 codex review ×2: BSD grep 不支援 (?!…) lookahead;且 substring
   # 濾法會放過 registry.npmjs.org.evil.example。改抓值後「精確比對」官方值,
   # 尾斜線正規化。)
-  bad_reg=$(_grep_text -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
+  bad_reg_n=$(_grep_text -E "^[[:space:]]*(@[^:]+:)?registry[[:space:]]*=" "$HOME/.npmrc" 2>/dev/null \
     | sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//; s:/+$::' \
-    | grep -v -x "https://registry.npmjs.org" | head -3 | tr '\n' ' ')
-  if [ -n "$bad_reg" ]; then
-    alert "Custom registry in ~/.npmrc — verify: $bad_reg"
-  fi
+    | grep -v -x "https://registry.npmjs.org" | wc -l | tr -d '[:space:]')
+  case "$bad_reg_n" in
+    ''|*[!0-9]*|0) ;;
+    *) alert "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定(值不顯示,可能含帳密;自己打開 ~/.npmrc 查看)" ;;
+  esac
 fi
 
 # 5. Known poisoned package names — search all package.json

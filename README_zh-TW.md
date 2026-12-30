@@ -45,7 +45,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 | Debian 13 容器（arm64） | 5.2.37 | 3.13 | 同上 |
 | Ubuntu 22.04 容器（arm64） | 5.1.16 | 3.10 | 同上 |
 
-容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。每次略過都會印一行「註：」。
+容器以 root 執行時，另外略過 3 條靠檔案權限製造故障的案例。每次略過都會印一行「註：」。當天最後一次改動（多擋幾種 `sed`、`rm` 寫法，registry 告警不印值）只在 macOS 與 Debian 12 容器重跑。
 
 - **未驗證**：WSL、x86_64、Alpine（預設沒有 bash）、python 3.9 以下。供應鏈掃描判讀 audit 結果
   （讀出漏洞數、依判讀結果發告警、寫快取）的那段在 Linux 上沒有跑過；合併規則本身有一條不靠 `jq` 的案例跑過。
@@ -111,7 +111,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   掃描乾淨時什麼都不印。`setup.sh` 沒有略過它的開關，不要的話事後刪掉 `settings.json` 裡 SessionStart 的
   `security-scan-hook.sh` 條目（重跑 `setup.sh` 會加回來）。
   它讀取的對象包括：Claude Code 與 Codex 設定、專案設定與 skill 內容、shell 啟動檔、npm registry 設定、
-  `.vscode/tasks.json`、`package.json`、lockfile、Python 相依檔與 GitHub workflow 檔；另外把
+  `.vscode/tasks.json`、`package.json`、lockfile、Python 相依檔與 GitHub workflow 檔（非官方 npm registry 的告警不印出 registry 的值，因為可能夾帳密，只提示去哪裡看）；另外把
   `~/.ssh/authorized_keys` 的大略行數（不含金鑰內容）記進 log，並列出 AI 工具目錄近期改過的檔；完整清單以腳本為準。
   腳本除了上述 npm／pnpm 的請求外不上傳任何東西；告警（含檔案路徑）會在開場印出，因此會進入對話內容。
   缺工具時可能無聲失效：沒有 `jq` 時 audit 仍會連 registry，但結果直接丟棄、不提示；沒有 `tee` 時多數告警

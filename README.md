@@ -13,7 +13,7 @@ The idea is to rely on structure instead of on the model being careful:
 
 ## What it is not
 
-- **Not a sandbox.** The hooks match text. They stop what an agent writes by accident, not someone trying to get past them. The test suite records 61 bypasses I chose not to chase and prints the count with a summary by category (in Chinese) at the end of every run. There are others it does not record: `sed --in-place` on a protected file and `rm --recurs --force` both get through today.
+- **Not a sandbox.** The hooks match text. They stop what an agent writes by accident, not someone trying to get past them. The test suite records 74 known bypasses that are still allowed and prints the count with a summary by category (in Chinese) at the end of every run. There are others it does not record.
 - **Not quiet.** Over 41 days on one machine, running the private edition, the Stop hook blocked 401 times. In 151 of them (38%) the agent then ran tests or sent a verifier; in 5 of those the verification was followed by another code change. In 77 (19%) the agent only answered in text: 14 said verification was still running or the work was unfinished, 10 said it had already verified and the hook had not recognised it, and 53 said something else. I read 8 of those 53. In 5 the agent had not changed any code that turn (the changes in the working tree came from an earlier session or another agent, or it had only written a scratch script), in 2 the work was still in progress, and in 1 it had only pasted a draft. I did not classify the remaining 173. Expect to tune it.
 - **Not a framework.** Nothing here runs unless you copy it in.
 - **Not in English, apart from this page.** The rule files, the code comments and the messages the hooks send back to the model are written in Traditional Chinese. The model reads them without trouble. You may not, so read a hook before you install it, or take only the pieces you can check.
@@ -34,7 +34,7 @@ The idea is to rely on structure instead of on the model being careful:
 | `CLAUDE.md` | Routing table and hard rules, loaded every session and kept under 60 lines. |
 | `rules/*.md` | When to delegate, when work counts as finished, how to treat untrusted content, an engineering contract. |
 | `reference/delegation-templates.md` | Eight prompt templates for handing work to subagents. |
-| `tests/gate-tests.py` | Regression tests for the hooks: 1,297 cases on macOS as of 2026-12-30, the known bypasses included. |
+| `tests/gate-tests.py` | Regression tests for the hooks: 1,395 cases on macOS as of 2026-12-30, the known bypasses included. |
 
 ## Platforms and requirements
 
@@ -47,7 +47,7 @@ Environments the regression tests were run in (2026-12-30). Every case that ran 
 | Debian 13 container (arm64) | 5.2.37 | 3.13 | Same |
 | Ubuntu 22.04 container (arm64) | 5.1.16 | 3.10 | Same |
 
-Run as root, the containers also skip 3 cases that depend on file permissions to cause a failure. Each skip prints a line.
+Run as root, the containers also skip 3 cases that depend on file permissions to cause a failure. Each skip prints a line. The last change that day (more `sed` and `rm` forms blocked, registry values no longer printed) was re-run on macOS and the Debian 12 container only.
 
 - **Not verified:** WSL, x86_64, Alpine (no bash by default), python 3.9 and older. The part of the supply-chain scan that reads audit results (counting vulnerabilities, raising alerts from them, writing the cache) has not been run on Linux; one case for the merge rule that does not need `jq` has.
 - **Required:** `/bin/bash`, `python3`, `git`, and the usual `grep`, `sed`, `awk`, `find`, `stat`, `date` (BSD or GNU).
@@ -123,7 +123,7 @@ The gate counts a subagent run as verification only when its type is exactly `ve
 Read this before running `setup.sh`, because it reaches further than the other hooks.
 
 - At session start, if the last finished scan is more than 24 hours old or none has finished, `security-scan-hook.sh` starts `security-scan.sh` in the background. The scan searches your home directory, skipping any folder named `Library`.
-- It reads, among other things: Claude Code and Codex configuration, project settings and skill files, shell startup files, npm registry settings, `.vscode/tasks.json`, `package.json`, lockfiles, Python dependency files and GitHub workflow files. It logs a rough count of the lines in `~/.ssh/authorized_keys`, not the keys, and lists recently changed files in AI tool directories. The script is the full list; read it if this matters to you.
+- It reads, among other things: Claude Code and Codex configuration, project settings and skill files, shell startup files, npm registry settings, `.vscode/tasks.json`, `package.json`, lockfiles, Python dependency files and GitHub workflow files. An alert about a non-official npm registry does not print the registry value, which can contain credentials; it says where to look instead. It logs a rough count of the lines in `~/.ssh/authorized_keys`, not the keys, and lists recently changed files in AI tool directories. The script is the full list; read it if this matters to you.
 - When `registry.npmjs.org` is reachable it runs `npm audit` or `pnpm audit` in each directory that has a `package-lock.json` or `pnpm-lock.yaml` up to five levels below your home directory, which contacts the registry for each of them. Once an audit has succeeded, an unchanged lockfile is not audited again for seven days. Only high and critical results raise an alert.
 - The script uploads nothing beyond those npm and pnpm requests. Alerts, which include file paths, are printed at session start and so become part of the conversation.
 - At session start the alerts are printed only when there are any, and one line is printed when a scan is started. A scan that finished clean prints nothing.

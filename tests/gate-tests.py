@@ -858,6 +858,78 @@ SAFETY_CASES = [
     ("12-21 第四批修正 H2：exec 3> >(bash) 換行 cat <<'EOF' >&3 → 擋", bash("exec 3> >(bash)\ncat <<'EOF' >&3\nif true; then rm .env; fi\nEOF"), 2),
     ("12-21 第四批修正 H3：eval \"$(git rev-parse HEAD)\" \"$(cat <<'EOF' …)\" → 擋", bash("eval \"$(git rev-parse HEAD)\" \"$(cat <<'EOF'\nif true; then rm .env; fi\nEOF\n)\""), 2),
     ("12-21 第四批修正 H3：eval \"$(git config x)\" \"$(cat <<'EOF' … then rm -rf …)\" → 擋", bash("eval \"$(git config --get x)\" \"$(cat <<'EOF'\nif true; then rm -rf ~/proj; fi\nEOF\n)\""), 2),
+    # 2026-12-30 疊加：
+    # sed 的就地改檔旗標不在第一個旗標、黏著後綴、BSD 的大寫 -I、指令帶路徑或是 gsed 時，
+    # 原判定（sed 後第一個旗標含 i 且 i 後是詞界）放行；長選項 --in-place 與多數縮寫也放行
+    # （只有 --i 改前就擋）。rm 的 GNU 長選項縮寫（--recurs、--r）原判定放行。
+    ("12-30 sed：-E -i '' 改 .env → 擋", bash("sed -E -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：--in-place 改 .env → 擋", bash("sed --in-place s/x/y/ .env"), 2),
+    ("12-30 sed：--in-place=.bak 改 .env → 擋", bash("sed --in-place=.bak s/x/y/ .env"), 2),
+    ("12-30 sed：--in-pl（GNU 縮寫）改 .env → 擋", bash("sed --in-pl s/x/y/ .env"), 2),
+    ("12-30 sed：--i（GNU 最短縮寫）改 .env → 擋", bash("sed --i s/x/y/ .env"), 2),
+    ("12-30 sed：-e … -i 改 .env → 擋", bash("sed -e s/x/y/ -i .env"), 2),
+    ("12-30 sed：-n -i '' 改 .env → 擋", bash("sed -n -i '' s/x/y/p .env"), 2),
+    ("12-30 sed：-ibak（黏著後綴）改 .env → 擋", bash("sed -ibak s/x/y/ .env"), 2),
+    ("12-30 sed：-iE 改 .env → 擋", bash("sed -iE s/x/y/ .env"), 2),
+    ("12-30 sed：-I ''（BSD 大寫）改 .env → 擋", bash("sed -I '' s/x/y/ .env"), 2),
+    ("12-30 sed：--expression=… --in-place 改 .env → 擋", bash("sed --expression=s/x/y/ --in-place .env"), 2),
+    ("12-30 sed：/usr/bin/sed -i '' 改 .env → 擋", bash("/usr/bin/sed -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：gsed -i 改 .env → 擋", bash("gsed -i s/x/y/ .env"), 2),
+    ("12-30 sed：gsed --in-place 改 .env → 擋", bash("gsed --in-place s/x/y/ .env"), 2),
+    ("12-30 sed：sudo sed -E -i '' 改 .env → 擋", bash("sudo sed -E -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：timeout 5 sed -E -i '' 改 .env → 擋", bash("timeout 5 sed -E -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：SED -E -i ''（大寫指令名）改 .env → 擋", bash("SED -E -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：-E -i '' 改 package-lock.json → 擋", bash("sed -E -i '' s/x/y/ package-lock.json"), 2),
+    ("12-30 sed：cd app && sed -E -i '' 改 .env → 擋", bash("cd app && sed -E -i '' s/x/y/ .env"), 2),
+    ("12-30 sed：-E -i '' 改帶路徑的 .env → 擋", bash("sed -E -i '' s/x/y/ ~/project/.env"), 2),
+    ("12-30 sed：if …; then sed -E -i '' 改 .env; fi → 擋", bash("if true; then sed -E -i '' s/x/y/ .env; fi"), 2),
+    ("12-30 sed：樣式含 |（s|a|b|）-i '' 改 .env → 擋", bash("sed -i '' 's|http://a|http://b|' .env"), 2),
+    ("12-30 sed：樣式含交替 (a|b) -E -i '' 改 .env → 擋", bash("sed -E -i '' 's/(a|b)/c/' .env"), 2),
+    ("12-30 sed：樣式含 ; --in-place 改 .env → 擋", bash("sed --in-place 's/a/b/;s/c/d/' .env"), 2),
+    ("12-30 sed：樣式含 ; 與空白 -E -i '' 改 .env → 擋", bash("sed -E -i '' 's/a/b/; s/c/d/' .env"), 2),
+    ("12-30 sed：樣式含「空白＋#」-E -i '' 改 .env → 擋", bash("sed -E -i '' 's/ #x//' .env"), 2),
+    ("12-30 sed：雙引號樣式含 | -i 改 yarn.lock → 擋", bash('sed -i "s|a|b|g" yarn.lock'), 2),
+    ("12-30 sed：樣式含 & -i '' 改 .env → 擋", bash("sed -i '' 's/x/&&y/' .env"), 2),
+    ("12-30 sed：反斜線跳脫的 \\| 未加引號 -i 改 .env → 擋", bash("sed -i s/a\\|b/c/ .env"), 2),
+    ("12-30 sed：cd app && 樣式含 | 改 .env → 擋", bash("cd app && sed -i '' 's|a|b|' .env"), 2),
+    ("12-30 sed：if …; then 樣式含 | 改 .env; fi → 擋", bash("if true; then sed -i '' 's|a|b|' .env; fi"), 2),
+    ("12-30 sed：sh -c 內樣式含 | 改 .env → 擋", bash("sh -c 'sed -i \"\" \"s|a|b|\" .env'"), 2),
+    ("12-30 sed：樣式含 | 改一般檔 → 放行", bash("sed -i '' 's|a|b|' app.py"), 0),
+    ("12-30 sed：樣式含 | 只讀 .env → 放行", bash("sed -n 's|a|b|p' .env"), 0),
+    ("12-30 sed：樣式含 | 改一般檔，管線後段讀 .env → 放行", bash("sed -i '' 's|a|b|' app.py | cat .env"), 0),
+    ("12-30 sed：引號不成對（不跑遮引號那一遍）改一般檔 → 放行", bash("sed -i '' 's|a|b| app.py"), 0),
+    ("12-30 sed（已知誤擋）：-f 黏著的檔名含 i，只讀 .env → 擋", bash("sed -n -fids.sed .env"), 2),
+    ("12-30 sed（已知誤擋）：就地改一般檔，樣式提到 .env → 擋", bash("sed -E -i '' 's/copy .env to/x/' README.md"), 2),
+    ("12-30 sed（已知誤擋）：寫檔 heredoc 的內文有一行 sed -E -i '' … .env → 擋", bash("cat > doc.md <<'EOF'\nsed -E -i '' s/a/b/ .env\nEOF"), 2),
+    ("12-30 rm（已知誤擋）：rm -- --r（-- 之後名為 --r 的檔）→ 擋", bash("rm -- --r"), 2),
+    ("12-30 sed：-E -i '' 改一般檔 → 放行", bash("sed -E -i '' s/x/y/ app.py"), 0),
+    ("12-30 sed：--in-place 改一般檔 → 放行", bash("sed --in-place s/x/y/ app.py"), 0),
+    ("12-30 sed：-E -i '' 改 .env.example → 放行", bash("sed -E -i '' s/x/y/ .env.example"), 0),
+    ("12-30 sed：-n 1p 讀 .env → 放行", bash("sed -n 1p .env"), 0),
+    ("12-30 sed：-E 讀 .env（不寫檔）→ 放行", bash("sed -E s/x/y/ .env"), 0),
+    ("12-30 sed：-s -n 讀 .env → 放行", bash("sed -s -n 1p .env"), 0),
+    ("12-30 sed：--quiet 讀 .env → 放行", bash("sed --quiet 1p .env"), 0),
+    ("12-30 sed（既有誤擋，改前已如此）：--expression=s/i/x/ 只讀 .env，原判定把 = 後的 i 當旗標 → 擋", bash("sed --expression=s/i/x/ .env"), 2),
+    ("12-30 sed：-n '/-i/p' 讀 .env（-i 在引號內的樣式裡、不是獨立 token）→ 放行", bash("sed -n '/-i/p' .env"), 0),
+    ("12-30 sed：echo 提到 sed -E -i .env（不在段首）→ 放行", bash("echo sed -E -i '' s/x/y/ .env"), 0),
+    ("12-30 sed：grep -- --in-place .env（不是 sed）→ 放行", bash("grep -- --in-place .env"), 0),
+    ("12-30 sed（已知誤擋）：只讀 .env，但樣式裡有空白隔開的 -i → 擋", bash("sed -n 's/a/ -i /p' .env"), 2),
+    ("12-30 rm：--recurs --force 家目錄下 → 擋", bash("rm --recurs --force ~/proj/x"), 2),
+    ("12-30 rm：--recursiv → 擋", bash("rm --recursiv ~/proj/x"), 2),
+    ("12-30 rm：--rec -f → 擋", bash("rm --rec -f ~/proj/x"), 2),
+    ("12-30 rm：--r（最短縮寫）→ 擋", bash("rm --r ~/proj/x"), 2),
+    ("12-30 rm：--force --recurs（順序對調）→ 擋", bash("rm --force --recurs ~/proj/x"), 2),
+    ("12-30 rm：sudo rm --recurs → 擋", bash("sudo rm --recurs --force ~/proj/x"), 2),
+    ("12-30 rm：/bin/rm --recurs → 擋", bash("/bin/rm --recurs --force ~/proj/x"), 2),
+    ("12-30 rm：RM --recurs（大寫指令名）→ 擋", bash("RM --recurs --force ~/proj/x"), 2),
+    ("12-30 rm：sh -c 'rm --recurs …' → 擋", bash("sh -c 'rm --recurs --force ~/proj/x'"), 2),
+    ("12-30 rm：find . -exec rm --recurs {} + → 擋", bash("find . -name build -exec rm --recurs {} +"), 2),
+    ("12-30 rm：--recurs 但無目標 → 擋", bash("rm --recurs --force"), 2),
+    ("12-30 rm：--recurs --force /tmp 底下 → 放行", bash("rm --recurs --force /tmp/x"), 0),
+    ("12-30 rm：--force 單檔 → 放行", bash("rm --force ~/proj/x.txt"), 0),
+    ("12-30 rm：--verbose 單檔 → 放行", bash("rm --verbose ~/proj/x.txt"), 0),
+    ("12-30 rm：-- --readme.txt（-- 後的檔名不是 --recursive 的縮寫）→ 放行", bash("rm -- --readme.txt"), 0),
+    ("12-30 rm：--interactive 單檔 → 放行", bash("rm --interactive ~/proj/x.txt"), 0),
 ]
 
 # 2026-11-17：計時案例。全是無害字串，預期放行且在 SAFETY_TIMING_LIMIT 秒內回來。
@@ -1031,6 +1103,36 @@ KNOWN_GAP_SAFETY_CASES = [
      bash("cat > x.txt <<EOF\n$(if true; then rm .env; fi)\nEOF"), 0),
     ("[KNOWN GAP] 第四批：if/then 內 cat heredoc 再 fi | $SHELL",
      bash("if true; then\ncat <<'EOF'\nif true; then rm .env; fi\nEOF\nfi | $SHELL"), 0),
+    # 2026-12-30：perl 的就地改檔旗標（-i 與 -p／-e 分開或併寫）。決定不補：屬直譯器一行流路線，記為已知繞法。
+    ("[KNOWN GAP] 12-30：perl -pi -e 改 .env（決定不補）",
+     bash("perl -pi -e s/x/y/ .env"), 0),
+    ("[KNOWN GAP] 12-30：perl -i -pe 改 .env（決定不補）",
+     bash("perl -i -pe s/x/y/ .env"), 0),
+    # 2026-12-30 查到、改前就放行的 sed 間接寫法：記錄現況，還沒決定要不要補。
+    ("[KNOWN GAP] 12-30：find -exec sed -i 改 .env（記錄現況，尚未決定）",
+     bash("find . -name .env -exec sed -i '' s/a/b/ {} +"), 0),
+    ("[KNOWN GAP] 12-30：ls .env | xargs sed -i（記錄現況，尚未決定）",
+     bash("ls .env | xargs sed -i '' s/a/b/"), 0),
+    ("[KNOWN GAP] 12-30：檔名來自變數 F=.env; sed -i … $F（記錄現況，尚未決定）",
+     bash("F=.env; sed -i '' s/a/b/ $F"), 0),
+    ("[KNOWN GAP] 12-30：指令名加反斜線 \\sed -i 改 .env（記錄現況，尚未決定）",
+     bash("\\sed -i '' s/a/b/ .env"), 0),
+    ("[KNOWN GAP] 12-30：sed 的 w 指令寫 .env（記錄現況，尚未決定）",
+     bash("sed -n 'w .env' app.py"), 0),
+    # 2026-12-30 查到：樣式含 | 或 ; 時，下列寫法仍放行（同一句換成 s/a/b/ 會擋）。
+    # 決定：程式不再加，記為已知繞法，文件只列實測過的寫法。
+    ("[KNOWN GAP] 12-30：bash -c 內有 cd … && 且樣式含 |（決定不再補）",
+     bash("bash -c 'cd app && sed -i \"\" \"s|a|b|\" .env'"), 0),
+    ("[KNOWN GAP] 12-30：sh -c 內有 if…then 且樣式含 |（決定不再補）",
+     bash("sh -c 'if true; then sed -i \"\" \"s|a|b|\" .env; fi'"), 0),
+    ("[KNOWN GAP] 12-30：樣式含 |，行尾註解裡有撇號（決定不再補）",
+     bash("sed -i '' 's|a|b|' .env # don't forget"), 0),
+    ("[KNOWN GAP] 12-30：樣式含 |，前面的 heredoc 內文有撇號（決定不再補）",
+     bash("cat <<'EOF'\nit's\nEOF\nsed -i '' 's|a|b|' .env"), 0),
+    ("[KNOWN GAP] 12-30：樣式含 |，反斜線續行後檔名頂格（決定不再補）",
+     bash("sed -i '' 's|a|b|' \\\n.env"), 0),
+    ("[KNOWN GAP] 12-30：樣式含 |，前面有背景工作 &（決定不再補）",
+     bash("sleep 1 & sed -i '' 's|a|b|' .env"), 0),
 ]
 
 
@@ -2039,21 +2141,110 @@ def check_security_scan(cases, td):
                         "dc9249230d01")
 
     # 1) .npmrc 惡意 registry 觸發告警；官方值（含尾斜線）不觸發
+    # 2026-12-30：告警不再印 registry 的值（可能夾帳密），原本斷言「evil.example 出現在告警」改成斷言有那則告警且不含值。
     h1 = new_home("scan-npmrc")
     with open(os.path.join(h1, ".npmrc"), "w") as f:
         f.write("registry=https://registry.npmjs.org.evil.example\n")
     rc, out, err = run_scan(h1)
     alerts = read_alerts(h1)
-    ok = (rc == 0 and "Custom registry" in alerts and "evil.example" in alerts)
-    cases.append(("security-scan: .npmrc 惡意 registry 觸發告警", ok))
+    ok = (rc == 0 and "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定" in alerts and "evil.example" not in alerts)
+    cases.append(("security-scan: .npmrc 惡意 registry 觸發告警（不印值）", ok))
 
     h1b = new_home("scan-npmrc-official")
     with open(os.path.join(h1b, ".npmrc"), "w") as f:
-        f.write("registry=https://registry.npmjs.org/\n")
+        f.write("registry=https://registry.npmjs.org/\n@corp:registry = https://registry.npmjs.org\n")
     rc, out, err = run_scan(h1b)
     alerts = read_alerts(h1b)
     ok = (rc == 0 and "Custom registry" not in alerts)
-    cases.append(("security-scan: .npmrc 官方 registry(含尾斜線)不觸發告警", ok))
+    cases.append(("security-scan: .npmrc 官方 registry(含尾斜線、scoped)不觸發告警", ok))
+
+    # 1c) 2026-12-30:registry 的值不得出現在告警檔、log、開場 hook 的輸出(假值);告警仍要有。
+    hook_script = os.path.join(ROOT, "security-scan-hook.sh")
+
+    def leak_surfaces(home):
+        hp = subprocess.run(["/bin/bash", hook_script], capture_output=True, timeout=60,
+                            env=dict(os.environ, HOME=home))
+        with open(os.path.join(home, ".claude", "security-scan.log"), encoding="utf-8", errors="replace") as f:
+            log = f.read()
+        hook_out = hp.stdout.decode(errors="replace")
+        return (hp.returncode, hook_out,
+                read_alerts(home) + "\n" + log + "\n" + hook_out + hp.stderr.decode(errors="replace"))
+
+    h1c = new_home("scan-npmrc-cred")
+    with open(os.path.join(h1c, ".npmrc"), "w") as f:
+        f.write("registry=https://fakeuser:FAKEPASS-AAA111@registry.example.test/\n"
+                "@corp:registry=https://scopeuser:FAKEPASS-BBB222@npm.example.test:8443/repo/\n"
+                "@path:registry=https://pathtoken.example.test/FAKEPATH-EEE555/user/?auth=FAKEQUERY-FFF666\n"
+                "@plain:registry=https://mirror.example.test/npm/\n"
+                "@official:registry=https://registry.npmjs.org/\n"
+                "//registry.example.test/:_authToken=FAKETOKEN-CCC333\n")
+    rc, out, err = run_scan(h1c)
+    alerts = read_alerts(h1c)
+    hrc, hook_out, surf = leak_surfaces(h1c)
+    needles = ("FAKEPASS-AAA111", "FAKEPASS-BBB222", "FAKEPATH-EEE555", "FAKEQUERY-FFF666",
+               "FAKETOKEN-CCC333", "fakeuser", "scopeuser", "example.test")
+    leaked = [n for n in needles if n in surf]
+    cases.append((f"security-scan: .npmrc registry 的值（含帳密、路徑、主機）不進告警、log、hook 輸出（洩漏 {leaked}）",
+                  rc == 0 and not leaked))
+    cases.append(("security-scan: .npmrc 四筆非官方＋一筆官方 → 只有一則 Custom registry 告警、不寫筆數",
+                  alerts.count("Custom registry in ~/.npmrc — verify: 有非官方 registry 設定") == 1
+                  and "筆" not in alerts))
+    cases.append(("security-scan: 開場 hook 正常結束並印出那則告警",
+                  hrc == 0 and "BEGIN UNTRUSTED SCAN OUTPUT" in hook_out and "Custom registry in ~/.npmrc" in hook_out))
+
+    # 1d) 格式不正常的值(多數取自檢查時找到的反例):每一種都不印值、都要告警。一個 HOME 一筆,免得互相遮蔽。
+    odd = [
+        ("slash-in-pass", "registry=https://FAKEODDUSR0:FAKEODDPW0/777@slash.example.test/\n", ("FAKEODDUSR0", "FAKEODDPW0")),
+        ("no-scheme", "registry=FAKEODDUSR9:FAKEODDPW9@bare.example.test\n", ("FAKEODDUSR9", "FAKEODDPW9")),
+        ("space", "registry=https://h1.example.test _authToken=FAKEODD-TOK1\n", ("FAKEODD-TOK1",)),
+        ("tab", "registry=https://h1.example.test\t_authToken=FAKEODD-TOK2\n", ("FAKEODD-TOK2",)),
+        ("comment", "registry=https://h1.example.test ; tok FAKEODD-TOK3\n", ("FAKEODD-TOK3",)),
+        ("bare-token", "registry=npm_FAKEODDTOK4\n", ("npm_FAKEODDTOK4",)),
+        ("no-host", "registry=https://FAKEODDUSR5:FAKEODDPW5\n", ("FAKEODDUSR5", "FAKEODDPW5")),
+        ("pct40", "registry=https://FAKEODDUSR7:FAKEODDPW7%40h1.example.test/\n", ("FAKEODDUSR7", "FAKEODDPW7")),
+        ("dotted-user-num-pass", "registry=https://FAKEODD.USR8:12345\n", ("FAKEODD.USR8",)),
+        ("secret-as-scheme", "registry=FAKEODDTOKA://h1.example.test/\n", ("FAKEODDTOKA",)),
+        ("bracket", "registry=http://[FAKEODDdeadbeef]/\n", ("FAKEODDdeadbeef",)),
+        ("dash-n", "registry=-n\n", ()),
+    ]
+    for tag, content, secrets in odd:
+        ho = new_home("scan-npmrc-odd-" + tag)
+        with open(os.path.join(ho, ".npmrc"), "w") as f:
+            f.write(content)
+        rc, out, err = run_scan(ho)
+        alerts = read_alerts(ho)
+        hrc, hook_out, surf = leak_surfaces(ho)
+        leaked = [n for n in secrets + ("example.test",) if n in surf]
+        cases.append((f"security-scan: 格式不正常的 registry 值（{tag}）不印值、仍告警（洩漏 {leaked}）",
+                      rc == 0 and not leaked and "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定" in alerts))
+
+    # 1e) npm config get registry 這條路徑:假 npm 回夾帳密的值,告警不印值
+    h1e = new_home("scan-npm-config-cred")
+    fb1e = os.path.join(h1e, "fakebin")
+    os.makedirs(fb1e)
+    with open(os.path.join(fb1e, "npm"), "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = config ] && echo 'https://cfguser:FAKEPASS-III999@cfg.example.test/'\nexit 0\n")
+    os.chmod(os.path.join(fb1e, "npm"), 0o755)
+    env1e = dict(os.environ, HOME=h1e, SECURITY_SCAN_SKIP_AUDIT="1",
+                 PATH=fb1e + os.pathsep + os.environ.get("PATH", ""))
+    p1e = subprocess.run(["bash", script], capture_output=True, timeout=60, env=env1e)
+    alerts = read_alerts(h1e)
+    hrc, hook_out, surf = leak_surfaces(h1e)
+    leaked = [n for n in ("FAKEPASS-III999", "cfguser", "cfg.example.test") if n in surf]
+    cases.append((f"security-scan: npm config 回的 registry 夾帳密時不印值、仍告警（洩漏 {leaked}）",
+                  p1e.returncode == 0 and not leaked and "npm registry is NOT official" in alerts))
+
+    # 1f) 超長的值(約 300KB)不會讓掃描變慢:先前試過「只留主機」的顯示函式在 140KB 時要數十秒
+    h1f = new_home("scan-npmrc-long")
+    with open(os.path.join(h1f, ".npmrc"), "w") as f:
+        f.write("registry=https://u:" + "FAKELONG" * 37500 + "@long.example.test/\n")
+    _t0 = time.time()
+    rc, out, err = run_scan(h1f)
+    _dt = time.time() - _t0
+    alerts = read_alerts(h1f)
+    cases.append((f"security-scan: 300KB 的 registry 值 20 秒內掃完、不印值、仍告警（{_dt:.1f} 秒）",
+                  rc == 0 and _dt < 20 and "FAKELONG" not in alerts
+                  and "Custom registry in ~/.npmrc — verify: 有非官方 registry 設定" in alerts))
 
     hobf = new_home("scan-obfuscated")
     settings_dir = os.path.join(hobf, "sample", ".claude")
@@ -4230,7 +4421,7 @@ def main():
               f"here-string 內跳脫引號、bash heredoc 內巢狀直譯器 heredoc、case 與函式定義包裝、"
               f"Blueprint 閉包字串內的 ) 與 getSchemaBuilder()->table 閉包 drop"
               f"、另有 16 條寫檔後以 _exec_signal 認不出的方式執行"
-              f"、2 條當下執行的寫法（未加引號 heredoc 內 $(…)、fi | $SHELL）、read-gate 的 {len(KNOWN_GAP_READ_CASES)} 條一行流／"
+              f"、2 條當下執行的寫法（未加引號 heredoc 內 $(…)、fi | $SHELL）、perl -pi 就地改受保護檔 2 條、sed 的間接寫法 5 條（find -exec／xargs／變數檔名／反斜線指令名／w 指令）、樣式含 | 時仍放行的 sed 寫法 6 條（sh -c 內層、註解或 heredoc 內文的撇號、續行、背景 &）、read-gate 的 {len(KNOWN_GAP_READ_CASES)} 條一行流／"
               f"間接讀檔（2026-09-05 檔頭自陳 debt）；真正的邊界靠工具層白名單與 "
               f"deny 規則（ask 實測不跳提示，見 security.md §5）。")
     for f in failures:
