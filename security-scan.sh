@@ -143,8 +143,12 @@ date +%s > "$START_TIMESTAMP_FILE"
 } > "$LOG"
 : > "$ALERTS"
 
+# 訊息裡的路徑來自被掃描的目錄，檔名可以含換行或 CR；各換成一個 ?，一則告警才固定佔一行，
+# 目錄名也就無法在開場畫面偽造「不可信區塊」的結束標記。
 alert() {
-  echo "[ALERT] $1" | tee -a "$ALERTS" >> "$LOG"
+  local msg="${1//$'\n'/?}"
+  msg="${msg//$'\r'/?}"
+  echo "[ALERT] $msg" | tee -a "$ALERTS" >> "$LOG"
 }
 
 info() {
