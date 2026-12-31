@@ -143,9 +143,10 @@ date +%s > "$START_TIMESTAMP_FILE"
 } > "$LOG"
 : > "$ALERTS"
 
-# 訊息裡的路徑來自被掃描的目錄，檔名可以含換行或 CR；各換成一個 ?，一則告警才固定佔一行，
-# 目錄名也就無法在開場畫面偽造「不可信區塊」的結束標記。
+# 路徑裡的換行（LF）與 CR 各換成一個 ?，一則告警固定佔一行。
+# LC_ALL=C：以位元組為單位替換。EUC 類語系會把前一個位元組和換行當成同一個字，替換就比對不到。
 alert() {
+  local LC_ALL=C
   local msg="${1//$'\n'/?}"
   msg="${msg//$'\r'/?}"
   echo "[ALERT] $msg" | tee -a "$ALERTS" >> "$LOG"
