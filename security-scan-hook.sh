@@ -90,12 +90,20 @@ fi
 # 屬不可信來源，本 hook 原本自己違反了那條）。所以：剝掉控制字元，並用明確
 # 標籤把整段標成資料。標記帶每次隨機的識別碼：檔名可以夾帶結束標記的字樣，但猜不到識別碼。
 if [ -s "$ALERTS" ]; then
-  _id=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  _id=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' 2>/dev/null)
   [ -n "$_id" ] || _id="$RANDOM$RANDOM$RANDOM"
-  _body=$(tr -d '\000-\010\013\014\016-\037' < "$ALERTS")
+  _body=$(tr -d '\000-\010\013\014\016-\037' 2>/dev/null < "$ALERTS")
   # awk 缺席或中途失敗就不用它的輸出，照原順序印，免得少掉告警
   _sorted=""
   [ -n "$_body" ] && { _sorted=$(printf '%s\n' "$_body" | _triage 2>/dev/null) || _sorted=""; }
+  if [ -z "$_body" ]; then
+    # 沒有 tr（或檔案讀不到、只有控制字元）：不把沒剝掉控制字元的內容印進對話，只說有幾行、請人自己看
+    _n=0
+    while IFS= read -r _line || [ -n "$_line" ]; do _n=$((_n + 1)); done 2>/dev/null < "$ALERTS"
+    echo "⚠️  供應鏈掃描告警檔有 $_n 行，但無法安全顯示（缺少 tr、檔案讀不到，或內容只有控制字元），請自己打開檔案看：$ALERTS"
+    echo ""
+    exit 0
+  fi
   echo "⚠️  供應鏈掃描告警（來自最近一次發布的掃描，可能是降級、沒跑完整的那輪）"
   if [ -n "$_sorted" ]; then
     echo "${_sorted%%$'\n'*}"

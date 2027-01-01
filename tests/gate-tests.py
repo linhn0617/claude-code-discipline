@@ -3228,7 +3228,7 @@ def check_audit_cache(cases, td):
     讓真的 audit_project 跑過快取讀值、時間戳驗證、audit 結果判定與寫快取。全程假 HOME、不連網。"""
     jq = bool(shutil.which("jq"))
     if not jq:
-        print("註：找不到 jq，略過 19 條要判讀 audit 結果的 audit-cache 案例，另 6 條只驗有沒有重跑、不驗寫快取（security-scan.sh 沒有 jq 時也不判讀、不寫快取）")
+        print("註：找不到 jq，略過 27 條要判讀 audit 結果的 audit-cache 案例，另 6 條只驗有沒有重跑、不驗寫快取（security-scan.sh 沒有 jq 時也不判讀、不寫快取）")
     script = os.path.join(ROOT, "security-scan.sh")
     fakebin = os.path.join(td, "audit-fakebin")
     os.makedirs(fakebin, exist_ok=True)
@@ -3362,6 +3362,35 @@ def check_audit_cache(cases, td):
     os.chmod(os.path.join(offbin, "curl"), 0o755)
     rc, calls, alerts = run_scan(hv, clean, first_path=offbin)
     cases.append(("audit-cache: 離線時照快取再報一次、不跑 audit", rc == 0 and calls == 0 and alerts == first))
+    # 快取過期又沒能重查：照舊數字報並註明，快取不動（下次照樣重查）；查成了就以新結果為準
+    note = "；這次沒能重查，數字來自過期的快取"
+    old = "%d 01 02" % (time.time() - 8 * 86400)
+    badnum = '{"metadata":{"vulnerabilities":{"high":"bogus","critical":0}}}'
+    for desc, out_json, fp, n in (("離線", clean, offbin, 0), ("registry 回錯誤 JSON", '{"error":{"code":"E500"}}', None, 1),
+                                  ("audit 沒有輸出", "", None, 1), ("漏洞數非數值", badnum, None, 1)):
+        set_cache(hv, old)
+        rc, calls, alerts = run_scan(hv, out_json, first_path=fp)
+        kept = open(cache_files(hv)[0]).read() == old
+        cases.append((f"audit-cache: 快取過期、{desc} → 照舊數字報並註明、快取不變",
+                      rc == 0 and calls == n and kept and alerts.count(first.rstrip("\n") + note + "\n") == 1
+                      and alerts.count("[ALERT]") == (2 if out_json == badnum else 1)))
+    rc, calls, alerts = run_scan(hv, clean)
+    cases.append(("audit-cache: 快取過期、重查結果乾淨 → 舊漏洞不再報", rc == 0 and calls == 1 and "audit:" not in alerts))
+    set_cache(hv, "%d 0 0" % (time.time() - 8 * 86400))
+    rc, calls, alerts = run_scan(hv, clean, first_path=offbin)
+    cases.append(("audit-cache: 快取過期、舊結果沒有漏洞、離線 → 不告警", rc == 0 and calls == 0 and alerts == ""))
+    hm = new_home("audit-stale-merge")
+    shutil.copytree(os.path.join(hm, "proj"), os.path.join(hm, "proj2"))
+    run_scan(hm, '{"metadata":{"vulnerabilities":{"high":2,"critical":1}}}')
+    set_cache(hm, old)
+    rc, calls, alerts = run_scan(hm, clean, first_path=offbin)
+    cases.append(("audit-cache: 兩個相同 lockfile 的快取都過期、離線 → 併成一則並註明",
+                  rc == 0 and len(cache_files(hm)) == 2 and alerts.count("[ALERT]") == 1 and note + "；另有 1 個" in alerts))
+    with open(cache_files(hm)[0], "w") as f:
+        f.write("%d 1 2" % time.time())
+    rc, calls, alerts = run_scan(hm, clean, first_path=offbin)
+    cases.append(("audit-cache: 相同 lockfile 一個快取新鮮、一個過期、離線 → 各自一行，只有過期的帶註記",
+                  rc == 0 and alerts.count("[ALERT]") == 2 and alerts.count(note) == 1 and "另有" not in alerts))
     set_cache(hv, "%d 0 0" % time.time())
     rc, calls, alerts = run_scan(hv, clean)
     cases.append(("audit-cache: 快取是沒有漏洞 → 不重跑、不告警", rc == 0 and calls == 0 and "audit:" not in alerts))
@@ -3556,7 +3585,7 @@ def check_audit_dedupe(cases, td):
                       keep(precious) and ((rc not in (None, 0) and lines == []) if kill else (rc == 0 and lines == judged([line(h, "solo")])))))
 
     def rec(d):
-        return b"".join(x + b"\0" for x in (b"npm", b"deadbeef", b"9", b"9", d))
+        return b"".join(x + b"\0" for x in (b"npm", b"deadbeef", b"9", b"9", b"", d))
 
     def tmpname(pid):
         return os.path.join(".claude", ".security-scan-audit.%s.partial" % pid)
@@ -3666,7 +3695,7 @@ def check_audit_dedupe(cases, td):
     cases.append(("audit-dedupe: 暫存檔可寫不可讀 → 報「可能遺失」" + root_note,
                   rc == 0 and (alerts(h).count(lost) == 1 if not root_note else each(h, ["solo"], lines))))
 
-    bad = "".join("printf '%%s\\0' npm deadbeef 9 '%s' /bad/%d >> \"$tmp\"; " % (v, i)
+    bad = "".join("printf '%%s\\0' npm deadbeef 9 '%s' '' /bad/%d >> \"$tmp\"; " % (v, i)
                   for i, v in enumerate(("a[0]", "1x")))
     h, rc, lines, _, _ = run("dedupe-corrupt-high", ["solo"], env_extra={"FAKE_TMP_HOOK": bad})
     cases.append(("audit-dedupe: 只有 high 欄損壞的紀錄 → 該筆顯示 ?、不合併，正常紀錄照常" + nojq_bad,
@@ -3693,7 +3722,7 @@ def check_audit_dedupe(cases, td):
                   and (len(lines) == 1 and lines[0] in [line(h, d) for d in two] if jq else lines == [])))
 
     # 兩筆損壞紀錄的 lock_sig、high 都相同：顯示都是 ?，但不得互併，也不得影響正常紀錄
-    bad = "".join("printf '%%s\\0' npm deadbeef '%s' 9 /bad/%d >> \"$tmp\"; " % (v, i)
+    bad = "".join("printf '%%s\\0' npm deadbeef '%s' 9 '' /bad/%d >> \"$tmp\"; " % (v, i)
                   for i, v in enumerate(("a[0]", "1x")))
     h, rc, lines, log, _ = run("dedupe-corrupt", two, env_extra={"FAKE_TMP_HOOK": 'if [ "$n" = 1 ]; then %s fi' % bad})
     good = [l for l in lines if "/bad/" not in l]
@@ -3703,7 +3732,7 @@ def check_audit_dedupe(cases, td):
                   == ["[ALERT] npm audit: /bad/%d → ? critical, 9 high (run 'npm audit' for details)" % i for i in (0, 1)]))
 
     # PID 重用：用兩個目錄，殘檔沒清掉時不論是讀進假紀錄或建檔失敗而不合併都會變紅
-    h, rc, lines, log, left = run("dedupe-ownpid", two, pre="printf '%s\\0' npm deadbeef 9 9 /stale/own > " + ownpid
+    h, rc, lines, log, left = run("dedupe-ownpid", two, pre="printf '%s\\0' npm deadbeef 9 9 '' /stale/own > " + ownpid
                                   + '; [ -s ' + ownpid + ' ] && touch "$HOME/seeded"')
     cases.append(("audit-dedupe: 自己 PID 的同名殘檔 → 不讀進本輪、照常合併" + nojq,
                   rc == 0 and os.path.isfile(os.path.join(h, "seeded")) and "/stale/own" not in alerts(h)
@@ -3716,15 +3745,15 @@ def check_audit_dedupe(cases, td):
                   and (len(lines) == 1 and lines[0] in [line(h, d) for d in two] if jq else lines == [])))
 
     # 合併規則本身不靠 jq：直接把合法紀錄寫進暫存檔（目錄自己的 audit 是 clean，有沒有 jq 都不會多出告警）
-    recs = [("npm", "s1", "1", "2", "/r/a"), ("npm", "s1", "1", "2", "/r/b"), ("npm", "s2", "1", "2", "/r/c"),
-            ("npm", "s1", "3", "2", "/r/d"), ("npm", "s1", "1", "4", "/r/e"), ("pnpm", "s1", "1", "2", "/r/f"),
-            ("npm", "", "1", "2", "/r/g"), ("npm", "", "1", "2", "/r/h")]
+    recs = [("npm", "s1", "1", "2", "", "/r/a"), ("npm", "s1", "1", "2", "", "/r/b"), ("npm", "s2", "1", "2", "", "/r/c"),
+            ("npm", "s1", "3", "2", "", "/r/d"), ("npm", "s1", "1", "4", "", "/r/e"), ("pnpm", "s1", "1", "2", "", "/r/f"),
+            ("npm", "", "1", "2", "", "/r/g"), ("npm", "", "1", "2", "", "/r/h"), ("npm", "s1", "1", "2", "；註記", "/r/i")]
     h, rc, lines, _, left = run("dedupe-inject", ["solo"], default=vuln(0, 0), env_extra={
         "FAKE_TMP_HOOK": "printf '%s\\0' " + " ".join(shlex.quote(x) for r in recs for x in r) + ' >> "$tmp"'})
-    cases.append(("audit-dedupe: 已記下的紀錄只有四欄全同才合併；lockfile、critical、high、工具任一不同或 lockfile 不明都各自一行",
+    cases.append(("audit-dedupe: 已記下的紀錄只有五欄全同才合併；lockfile、critical、high、註記、工具任一不同或 lockfile 不明都各自一行",
                   rc == 0 and not left and sorted(lines) == sorted(
                       [line(h, "/r/a", 1, 2) + tail % 1 + "/r/b"]
-                      + [line(h, d, int(c), int(hi), t) for t, _, c, hi, d in recs[2:]])))
+                      + [line(h, d, int(c), int(hi), t) + n for t, _, c, hi, n, d in recs[2:]])))
 
     same = ["wt1", "wt2", "wt3"]
     h, rc, lines, log, left = run("dedupe-same", same)
@@ -3902,6 +3931,23 @@ def check_scan_0101(cases, td):
         rc, alerts, _ = run_scan({"p/requirements.txt": (text + "\n").encode()})
         cases.append((f"security-scan: requirements.txt {desc} → {want} 則告警",
                       rc == 0 and alerts.count("[ALERT]") == want and alerts.count("Possibly-affected PyPI package") == want))
+    # 2b2) 名稱後面接別的東西的寫法也要告警；名稱只是一部分、或只在註解裡的不告警
+    for name, text, want in (
+            ("requirements.txt", "mistralai # note", 1), ("requirements.txt", "mistralai ; python_version>'3'", 1),
+            ("requirements.txt", "guardrails-ai;python_version>'3'", 1), ("requirements.txt", "mistralai @ https://x.example.test/a.whl", 1),
+            ("requirements.txt", "mistralai (>=1.0)", 1), ("requirements.txt", "mistralai \\\n  --hash=sha256:aa", 1),
+            ("requirements.txt", "mistralai --hash=sha256:aa", 1), ("requirements.txt", "\u3000Mistral_AI\u00a0# x", 1),
+            ("pyproject.toml", 'dependencies = ["mistralai >=1.0"]', 1), ("pyproject.toml", 'dependencies = ["mistralai ; python_version>\'3\'"]', 1),
+            ("pyproject.toml", 'dependencies = ["mistralai @ https://x.example.test/a"]', 1), ("pyproject.toml", 'dependencies = ["mistralai (>=1.0,<2.0)"]', 1),
+            ("requirements.txt", "# mistralai", 0), ("requirements.txt", "flask # mistralai", 0), ("requirements.txt", "mistralai-foo # note", 0),
+            ("requirements.txt", "mistralai_helper @ https://x.example.test/a", 0), ("requirements.txt", "my-mistralai ; python_version>'3'", 0),
+            ("pyproject.toml", 'd = ["mistralai [agents]>=1.0"]', 1), ("pyproject.toml", 'd = [" guardrails-ai == 1 "]', 1),
+            ("pyproject.toml", 'description = "\u652f\u63f4 mistralai"', 0), ("pyproject.toml", 'description = "mistralai (official) client"', 0),
+            ("pyproject.toml", 'model = "mistralai/Example-7B"', 0), ("pyproject.toml", 'x = ["mistralai-foo >=1.0"]', 0),
+            ("poetry.lock", '[package.extras]\nmistral = ["mistralai (>=1.0)"]', 0), ("poetry.lock", 'name = "mistralai"', 1)):
+        rc, alerts, _ = run_scan({"p/" + name: (text + "\n").encode()})
+        cases.append((f"security-scan: {name} 寫 {ascii(text)} → {want} 則告警",
+                      rc == 0 and alerts.count("[ALERT]") == want and alerts.count("Possibly-affected PyPI package") == want))
     # 2c) 缺 tr → 標降級並說明
     nt = os.path.join(td, "scan-notr")
     os.makedirs(nt)
@@ -3937,6 +3983,11 @@ def check_scan_0101(cases, td):
     u16 = '{"packages": {"node_modules/@ctrl/tinycolor": {"version": "4.1.1"}}}'.encode("utf-16")
     for desc, files, extra in (("UTF-16 的 package.json", {"p/package.json": u16}, {}),
                                ("UTF-16 的 package-lock.json", {"p/package-lock.json": u16}, {}),
+                               ("UTF-16 的 requirements.txt", {"p/requirements.txt": "mistralai==1.0\n".encode("utf-16")}, {}),
+                               ("沒有 BOM 的 UTF-16 requirements.txt", {"p/requirements.txt": "mistralai==1.0\n".encode("utf-16-le")}, {}),
+                               ("名稱夾 NUL 的 uv.lock", {"p/uv.lock": b'[[package]]\nname = "mistral\0ai"\n'}, {}),
+                               ("檔尾一個 NUL 的 poetry.lock", {"p/poetry.lock": b'[[package]]\nname = "ok"\n\0'}, {}),
+                               ("含 NUL 的 Pipfile.lock", {"p/Pipfile.lock": b'{"default": {"ok": {}}}\0'}, {}),
                                ("檔尾一個 NUL 的 pnpm-lock.yaml", {"p/pnpm-lock.yaml": b"packages:\n  ok@1.0.0: {}\n\0"}, {}),
                                ("沒有 python3 時 UTF-16 的 yarn.lock", {"p/yarn.lock": u16}, {"SECURITY_SCAN_FORCE_NO_PYTHON": "1"})):
         rc, alerts, _ = run_scan(files, **extra)
@@ -3950,6 +4001,13 @@ def check_scan_0101(cases, td):
     cases.append(("security-scan: 目錄名含換行時 log 的 info 行不多出一行",
                   rc == 0 and "hook present: ~/p?[ALERT] FORGED/" in log and not any(l.startswith("[ALERT]") for l in log.splitlines())))
     cases.append(("security-scan: authorized_keys 只算金鑰（2 把，另有空行與註解）", "authorized_keys has 2 entries" in log))
+    rc, _, log = run_scan({".codex/a\n[ALERT] FORGED.json": b"{}", ".codex/b\n": b"", ".codex/c.toml": b""})
+    cases.append(("security-scan: 最近異動檔的檔名含換行 → log 不多出一行，其他檔照列",
+                  rc == 0 and "\n~/.codex/a?[ALERT] FORGED.json\n" in log and "\n~/.codex/c.toml\n" in log
+                  and not any(l.startswith("[ALERT]") for l in log.splitlines())))
+    rc, _, log = run_scan({f".codex/f{i}.json": b"" for i in range(25)})
+    cases.append(("security-scan: 最近異動檔最多列 20 個", rc == 0 and len(re.findall(r"^~/\.codex/f\d+\.json$", log, re.M)) == 20
+                  and "=== Scan finished" in log))
 
     # 6) 開場 hook：識別碼每次不同、內容猜不到；急迫的排前面；一則都不少
     lines = ["[ALERT] /h/p/package-lock.json -> @ctrl/tinycolor@4.1.1: affected family",
@@ -3997,6 +4055,16 @@ def check_scan_0101(cases, td):
         time.sleep(0.1)
     cases.append(("security-scan-hook: 從未掃描過 → 先啟動掃描、後印告警",
                   os.path.exists(os.path.join(h, "started")) and 0 <= out.find("scan started in background") < out.find("--- BEGIN UNTRUSTED")))
+    # 沒有 tr 剝不掉控制字元：不印內容，但要說有告警、去哪裡看
+    nt2 = os.path.join(td, "hook-notr")
+    os.makedirs(nt2)
+    for tool in ("cat", "date", "od", "awk"):
+        os.symlink(shutil.which(tool), os.path.join(nt2, tool))
+    for desc, text, n in (("兩則", "[ALERT] CRITICAL: /h/a\n[ALERT] \x1b[31m/h/b\n", 2), ("檔尾沒有換行", "[ALERT] /h/a", 1)):
+        rc, out = run_hook(text, PATH=nt2)
+        cases.append((f"security-scan-hook: 沒有 tr（{desc}）→ 不印空區塊、不印內容，說出行數與檔案位置",
+                      rc == 0 and f"告警檔有 {n} 行" in out and "/.claude/security-scan-alerts.txt" in out
+                      and "[ALERT]" not in out and "UNTRUSTED" not in out))
     # 沒有 awk 時不排序，但內容不能不見
     nb = os.path.join(td, "hook-noawk")
     os.makedirs(nb)

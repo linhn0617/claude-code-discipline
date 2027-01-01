@@ -341,7 +341,18 @@ find "$SCAN_ROOT" -type f \( -name "requirements*.txt" -o -name "Pipfile" -o -na
      || grep -qiE "['\"]${_PY_BAD}([=<>!~\[][^'\"]*)?['\"]" "$f" 2>/dev/null \
      || grep -qiE "^[[:space:]]*name[[:space:]]*=[[:space:]]*['\"]${_PY_BAD}['\"]" "$f" 2>/dev/null; then
     alert "Possibly-affected PyPI package in $f (verify version)"
+  else
+    # 名稱後面接註解、環境標記、@ 網址、括號版本、續行或 --hash 這類選項，以及引號內名稱與版本之間有空白。
+    # 鎖檔不套用：裝了的套件在鎖檔裡必有 name 那一行，這幾種寫法只出現在別的套件列出的選用依賴
+    case "$f" in
+      *.lock) ;;
+      *) if grep -qiE "^[^!-~]*${_PY_BAD}[^!-~]*([#;@(\\]|--[a-z])" "$f" 2>/dev/null \
+            || grep -qiE "['\"][[:space:]]*${_PY_BAD}[[:space:]]*(([=<>!~[;@]|\([[:space:]]*[=<>!~])[^'\"]*)?['\"]" "$f" 2>/dev/null; then
+           alert "Possibly-affected PyPI package in $f (verify version)"
+         fi ;;
+    esac
   fi
+  _has_nul "$f" && alert "含 NUL 位元組、無法可靠檢查，請人工檢查: $f"
 done
 
 # 5c. Lockfile scan — catches transitive dependencies (per-entry, 2026-07-31 深修)
@@ -715,7 +726,7 @@ _sha256() {
 
 # 本輪有漏洞的 audit 結果先記在這裡，兩個迴圈跑完由 audit_flush 合併告警：同一 repo 的多個
 # worktree lockfile 相同，逐目錄告警會把真正的新告警淹沒。用檔案是因為迴圈在 pipeline 的
-# subshell 裡、變數帶不出來；每筆五欄、各以 NUL 結尾（路徑含任何字元都不會串欄）。
+# subshell 裡、變數帶不出來；每筆六欄、各以 NUL 結尾（路徑含任何字元都不會串欄）。
 # 開跑前清掉已死行程留下的殘檔（SIGKILL 等）；檔名裡的行程還活著的一律不動。
 # 用 ps -p 而非 kill -0：後者對別的使用者的行程回 EPERM，會把活的當成死的。PID 1 必定存在，
 # 查不到它代表 ps 不可用或看不到別人的行程（精簡版 ps、沙盒、hidepid），此時一律不刪。
@@ -752,9 +763,16 @@ _audit_tmp_usable() {
 # 記下一筆有漏洞的結果。寫不進暫存檔就照舊直接告警——寧可重複，不可漏報。檔案中途消失時不重建（>> 會重建），
 # 否則 audit_flush 看到檔案還在，先前記下的結果就靜默遺失
 _audit_record() {
-  local tool="$1" lock_sig="$2" critical="$3" high="$4" project_dir="$5"
-  _audit_tmp_usable && printf '%s\0%s\0%s\0%s\0%s\0' "$tool" "$lock_sig" "$critical" "$high" "$project_dir" 2>/dev/null >> "$AUDIT_RESULTS" \
-    || alert "$tool audit: $project_dir → $critical critical, $high high (run '$tool audit' for details)"
+  local tool="$1" lock_sig="$2" critical="$3" high="$4" project_dir="$5" note="${6:-}"
+  _audit_tmp_usable && printf '%s\0%s\0%s\0%s\0%s\0%s\0' "$tool" "$lock_sig" "$critical" "$high" "$note" "$project_dir" 2>/dev/null >> "$AUDIT_RESULTS" \
+    || alert "$tool audit: $project_dir → $critical critical, $high high (run '$tool audit' for details)$note"
+}
+
+# 該重查卻沒查成（離線、registry 出錯、缺 jq 等）：快取裡有漏洞就照舊數字再報並註明，免得已知漏洞從告警消失。
+# 不動快取，下次掃描照樣重查。讀的是 audit_project 的區域變數（bash 的動態範圍）
+_audit_stale() {
+  [ $(( stale_crit + stale_high )) -gt 0 ] || return 0
+  _audit_record "$tool" "$lock_sig" "$stale_crit" "$stale_high" "$project_dir" "；這次沒能重查，數字來自過期的快取"
 }
 
 # 快取欄位驗證：純數字、最多 12 位。內容會進算術，bash 對 $(( )) 內的字串會遞迴求值、可執行指令。
@@ -778,6 +796,7 @@ audit_project() {
   cache_key=$(printf '%s|%s|%s' "$project_dir" "$tool" "$lock_sig" | _sha256 | cut -c1-16)
   local cache_file="$AUDIT_CACHE_DIR/$cache_key"
 
+  local stale_crit=0 stale_high=0
   if [ -f "$cache_file" ]; then
     # 內容是「時間 critical high」。七天內不重跑 audit，但有漏洞就照快取的數字再報一次；只報第一次的話，
     # 還沒修的漏洞隔天就從告警消失。格式不符（含只有時間的舊格式）、時間在未來都視為過期、重跑。
@@ -786,15 +805,16 @@ audit_project() {
     read -r last c_crit c_high rest 2>/dev/null < "$cache_file"
     if [ -z "$rest" ] && _cache_num "$last" && _cache_num "$c_crit" && _cache_num "$c_high"; then
       age=$(( $(date +%s) - 10#$last ))
+      c_crit=$((10#$c_crit)); c_high=$((10#$c_high))
       if [ "$age" -ge 0 ] && [ "$age" -lt "$WEEK_SECONDS" ]; then
-        c_crit=$((10#$c_crit)); c_high=$((10#$c_high))
         [ $(( c_crit + c_high )) -gt 0 ] && _audit_record "$tool" "$lock_sig" "$c_crit" "$c_high" "$project_dir"
         return 0
       fi
+      stale_crit=$c_crit; stale_high=$c_high
     fi
   fi
-  # 快取要在這之前讀：離線時仍要報出七天內已知的漏洞
-  [ "$NETWORK_OK" -eq 1 ] || return 0
+  # 快取要在這之前讀：離線時仍要報出已知的漏洞
+  [ "$NETWORK_OK" -eq 1 ] || { _audit_stale; return 0; }
 
   local output high critical total
   case "$tool" in
@@ -818,6 +838,7 @@ audit_project() {
     case "$critical" in ''|*[!0-9]*) critical=0; _audit_bad=1 ;; *) critical=$((10#$critical)) ;; esac
     if [ "$_audit_bad" = "1" ]; then
       alert "$tool audit: $project_dir → 回應中的漏洞數非數值，無法判定（未寫入快取，下次重試）"
+      _audit_stale
       return 0
     fi
     total=$(( high + critical ))
@@ -829,10 +850,12 @@ audit_project() {
     # cache 只在 audit 真的有輸出時寫(2026-07-31:失敗的 audit 不再吃掉
     # 七天窗口;NETWORK_OK 閘門已擋住離線時的重試風暴)。
     echo "$(date +%s) $critical $high" > "$cache_file"
+  else
+    _audit_stale
   fi
 }
 
-# 依（tool、lock_sig、critical、high）分組，每組只發一行 alert，其餘目錄列在該行尾註、並寫進 log。
+# 依（tool、lock_sig、critical、high、註記）分組，每組只發一行 alert，其餘目錄列在該行尾註、並寫進 log。
 # lock_sig 空字串代表不知道 lockfile 內容是否相同，不合併。
 audit_flush() {
   [ "$AUDIT_TMP_CREATED" -eq 1 ] || return 0
@@ -841,14 +864,14 @@ audit_flush() {
     alert "audit 結果暫存檔中途消失或無法讀取，本輪 audit 結果可能遺失，下次掃描會從快取補報；急的話請手動跑 npm／pnpm audit"
     return 0
   fi
-  local tool sig critical high dir key i found extra n=0
-  local -a keys tools crits highs dirs extras others
+  local tool sig critical high note dir key i found extra n=0
+  local -a keys tools crits highs notes dirs extras others
   while IFS= read -r -d '' tool && IFS= read -r -d '' sig && IFS= read -r -d '' critical \
-        && IFS= read -r -d '' high && IFS= read -r -d '' dir; do
+        && IFS= read -r -d '' high && IFS= read -r -d '' note && IFS= read -r -d '' dir; do
     # audit_project 只會寫出十進位整數，超大數字溢位時為負；其他形態是檔案損壞，照報但不合併
     case "${critical#-}" in ''|*[!0-9]*) critical="?"; sig="" ;; esac
     case "${high#-}" in ''|*[!0-9]*) high="?"; sig="" ;; esac
-    key="$tool|$sig|$critical|$high"
+    key="$tool|$sig|$critical|$high|$note"
     found=-1
     if [ -n "$sig" ]; then
       for ((i = 0; i < n; i++)); do
@@ -860,14 +883,14 @@ audit_flush() {
       others[found]="${others[found]}${others[found]:+、}$dir"
       info "$tool audit: lockfile 與 ${dirs[found]} 相同、併入該行告警: $dir → $critical critical, $high high"
     else
-      keys[n]=$key; tools[n]=$tool; crits[n]=$critical; highs[n]=$high; dirs[n]=$dir; extras[n]=0; others[n]=""
+      keys[n]=$key; tools[n]=$tool; crits[n]=$critical; highs[n]=$high; notes[n]=$note; dirs[n]=$dir; extras[n]=0; others[n]=""
       n=$((n + 1))
     fi
   done < "$AUDIT_RESULTS"
   for ((i = 0; i < n; i++)); do
     extra=""
     [ "${extras[i]}" -gt 0 ] && extra="；另有 ${extras[i]} 個 lockfile 與結果相同的目錄：${others[i]}"
-    alert "${tools[i]} audit: ${dirs[i]} → ${crits[i]} critical, ${highs[i]} high (run '${tools[i]} audit' for details)$extra"
+    alert "${tools[i]} audit: ${dirs[i]} → ${crits[i]} critical, ${highs[i]} high (run '${tools[i]} audit' for details)${notes[i]}$extra"
   done
   rm -f "$AUDIT_RESULTS" 2>/dev/null
 }
@@ -891,7 +914,13 @@ fi
 
 # 8. Recently touched dotfiles under AI tool dirs (last 24h)
 info "Recently modified AI tool files (last 24h):"
-find "$HOME/.claude" "$HOME/.codex" "$HOME/.vscode" "$HOME/.vscode-insiders" -maxdepth 3 -type f -mtime -1 \( -name "*.json" -o -name "*.toml" -o -name "*.sh" -o -name "*.js" \) 2>/dev/null | head -20 >> "$LOG"
+find "$HOME/.claude" "$HOME/.codex" "$HOME/.vscode" "$HOME/.vscode-insiders" -maxdepth 3 -type f -mtime -1 \( -name "*.json" -o -name "*.toml" -o -name "*.sh" -o -name "*.js" \) -print0 2>/dev/null | {
+  _n=0
+  while [ "$_n" -lt 20 ] && IFS= read -r -d '' f; do
+    printf '%s\n' "$(_one_line "$f")"
+    _n=$((_n + 1))
+  done
+} >> "$LOG"
 
 # Summary
 ALERT_COUNT=$(wc -l < "$ALERTS" | tr -d ' ')

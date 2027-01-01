@@ -51,7 +51,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   （讀出漏洞數、依判讀結果發告警、寫快取）的那段在 Linux 上沒有跑過；合併規則本身有一條不靠 `jq` 的案例跑過。
 - **必要**：`/bin/bash`、`python3`、`git`，以及系統內建的 `grep`、`sed`、`awk`、`find`、`stat`、`date` 等工具
   （BSD 或 GNU 版都可以）。
-- **供應鏈掃描的 audit 段另需**：`curl`、`npm`（或 `pnpm`）、`jq`，以及 `shasum` 或 `sha256sum`；缺任何一個時，audit 可能被略過或結果不完整，而且不會發告警（細節見下方「Hook 行為」的供應鏈掃描一項）。
+- **供應鏈掃描的 audit 段另需**：`curl`、`npm`（或 `pnpm`）、`jq`，以及 `shasum` 或 `sha256sum`；缺任何一個時，audit 可能被略過或結果不完整，而且沒有告警會說缺了工具（細節見下方「Hook 行為」的供應鏈掃描一項）。
   另用 `ps` 清掉上次中斷留下的暫存檔；沒有 `ps`（精簡的 Linux 容器常見，套件名多為 `procps`）時不清，其餘不受影響。
 
 ## 安裝
@@ -108,7 +108,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   管線和輸出重導向仍可用，動態及間接讀取的限制見腳本說明。
 - **供應鏈掃描**：開場時若距上次完成超過 24 小時，或從未完成過，就在背景掃家目錄
   （跳過任何名為 `Library` 的資料夾）；連得到 `registry.npmjs.org` 時，會在家目錄下五層內有 `package-lock.json` 或
-  `pnpm-lock.yaml` 的目錄跑 `npm audit` 或 `pnpm audit`（會連 registry；audit 成功過之後，lockfile 沒變的七天內不重跑，但有漏洞的話每次掃描都照上次的數字再報；
+  `pnpm-lock.yaml` 的目錄跑 `npm audit` 或 `pnpm audit`（會連 registry；audit 成功過之後，lockfile 沒變的七天內不重跑，但有漏洞的話每次掃描都照上次的數字再報；七天過後若連不到 registry 或重跑失敗，照舊數字再報並註明來自過期的快取；
   只有 high 與 critical 會發告警）。開場時有告警才印告警，啟動掃描時另印一行；
   掃描乾淨時什麼都不印。`setup.sh` 沒有略過它的開關，不要的話事後刪掉 `settings.json` 裡 SessionStart 的
   `security-scan-hook.sh` 條目（重跑 `setup.sh` 會加回來）。
@@ -120,13 +120,15 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   （如 `@uipath/`）命中時只印範圍、不印是哪個套件，要自己打開檔案看；同一個 lockfile 裡同一範圍命中多筆、訊息相同的併成一則。
   `package.json`、`package-lock.json`、`pnpm-lock.yaml` 或 `yarn.lock` 含 NUL 位元組時（整份以 UTF-16 存檔也是）比對不可靠，所以會另發一則告警，請你人工檢查。
   這三種 lockfile 解析失敗、也找不到清單上的套件時同樣會告警；解析出零個條目（例如空的 `yarn.lock`）或 `python3` 沒有正常結束時除外，只記在 log。沒有 `python3` 時完全不解析 lockfile，壞掉的檔不會另外告警。
+  Python 相依檔（`requirements*.txt`、`Pipfile`、`pyproject.toml`、`Pipfile.lock`、`poetry.lock`、`uv.lock`）含 NUL 時也會另發同樣的告警。
+  `requirements*.txt`、`Pipfile`、`pyproject.toml` 裡，清單上的套件名後面接註解、環境標記、`@` 網址、括號版本或 `--hash` 這類選項也找得到；只寫在 Git 網址 `#egg=名稱` 裡的找不到。
   腳本除了上述 npm／pnpm 的請求外不上傳任何東西；告警（含檔案路徑）會在開場印出，因此會進入對話內容。開場先印各類筆數，
   再依 CRITICAL、其他可疑跡象、audit、受影響套件家族的順序列出；區塊的開始與結束標記帶每次隨機的識別碼，檔名偽造不了。
-  缺工具時可能無聲失效：沒有 `jq` 時 audit 仍會連 registry，但結果直接丟棄、不提示；沒有 `tee` 時多數告警
+  缺工具時可能無聲失效：沒有 `jq` 時 audit 仍會連 registry，但結果直接丟棄、不提示（快取裡已有的舊漏洞除外）；沒有 `tr` 時開場只印告警檔有幾行、在哪裡，不印告警內容；沒有 `tee` 時多數告警
   寫不出來，包括「必要工具缺席」那一條；沒有雜湊工具（`shasum` 與 `sha256sum` 都沒有）時 audit 結果不快取、不合併，
   每次掃描都會對每個目錄重跑、各報一行。掃描降級（例如缺 `find`、`grep`、`sed` 或 `tee`）時只保留
   上次完成的時間、下個 session 重試，所以顯示的告警可能來自降級的那一輪；SessionStart 印出的時間是上次完整完成的時間。lockfile 與 audit 結果
-  相同的目錄（例如同一 repo 的多個 worktree）合併成一行告警。
+  相同的目錄（例如同一 repo 的多個 worktree）合併成一行告警；有「過期快取」註記的和沒有的不合併。
   **從舊版升級之後**，舊的告警檔在下一次掃描完成前仍會在開場印出，內容可能含舊版留下的 registry 值。請手動重跑一次掃描：
   `bash ~/.claude/security-scan.sh`。它不受 24 小時間隔限制，跑完會換掉 `~/.claude/security-scan-alerts.txt`
   與 `~/.claude/security-scan.log`。若另一個掃描正在跑，它會立刻結束、沒有錯誤訊息，也什麼都不換，所以要確認：
