@@ -34,7 +34,7 @@ The idea is to rely on structure instead of on the model being careful:
 | `CLAUDE.md` | Routing table and hard rules, loaded every session and kept under 60 lines. |
 | `rules/*.md` | When to delegate, when work counts as finished, how to treat untrusted content, an engineering contract. |
 | `reference/delegation-templates.md` | Eight prompt templates for handing work to subagents. |
-| `tests/gate-tests.py` | Regression tests for the hooks: 1,687 cases on macOS as of 2027-01-01, the known bypasses included. |
+| `tests/gate-tests.py` | Regression tests for the hooks: 1,693 cases on macOS as of 2027-01-01, the known bypasses included. |
 
 ## Platforms and requirements
 

@@ -2975,6 +2975,65 @@ def check_security_scan_hook(cases, td):
     cases.append(("security-scan-hook: 掃描進行中（鎖 owner 存活）→ 不重複觸發",
                   rc == 0 and not wait_marker(h1b, 1.5)))
 
+    # 1b2) 鎖的 PID 活著，但鎖已超過硬上限（PID 被別的程式重用）→ 照常觸發；上限內仍不觸發
+    for name, hours, want in (("hook-lock-reused-pid", 13, True), ("hook-lock-long-scan", 11, False)):
+        hx = new_home(name)
+        lock = os.path.join(hx, ".claude", ".security-scan.lock")
+        os.makedirs(lock, exist_ok=True)
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(str(os.getpid()))
+        old = time.time() - hours * 3600
+        os.utime(lock, (old, old))
+        set_ts(hx, ".security-scan-last-run", 100000)
+        rc, out, err = run_hook_scan(hx)
+        cases.append((f"security-scan-hook: 鎖的 PID 存活、鎖已 {hours} 小時 → {'照常觸發' if want else '不觸發'}",
+                      rc == 0 and wait_marker(hx, 5.0 if want else 1.5) == want))
+    # 1b3) 鎖超過硬上限，但 PID 就是掃描本身（例如掃到一半電腦睡眠過夜）→ 不得再啟動第二份
+    hs = new_home("hook-lock-slept-scan")
+    fake = os.path.join(hs, "running", "security-scan.sh")
+    os.makedirs(os.path.dirname(fake))
+    with open(fake, "w") as f:
+        f.write("sleep 60\n:\n")
+    scan = subprocess.Popen(["bash", fake], start_new_session=True)
+    try:
+        lock = os.path.join(hs, ".claude", ".security-scan.lock")
+        os.makedirs(lock, exist_ok=True)
+        with open(os.path.join(lock, "pid"), "w") as f:
+            f.write(str(scan.pid))
+        old = time.time() - 13 * 3600
+        os.utime(lock, (old, old))
+        set_ts(hs, ".security-scan-last-run", 100000)
+        rc, out, err = run_hook_scan(hs)
+        cases.append(("security-scan-hook: 鎖已 13 小時但 PID 就是掃描本身 → 不觸發",
+                      rc == 0 and scan.poll() is None and not wait_marker(hs, 1.5)))
+        # 1b4) ps 不能用：查不出那個 PID 是什麼，當作還在跑
+        nops = os.path.join(hs, "nops")
+        os.makedirs(nops)
+        with open(os.path.join(nops, "ps"), "w") as f:
+            f.write("#!/bin/bash\nexit 127\n")
+        os.chmod(os.path.join(nops, "ps"), 0o755)
+        p = subprocess.run(["bash", hook_script], capture_output=True, timeout=15,
+                           env=dict(os.environ, HOME=hs, PATH=nops + os.pathsep + os.environ["PATH"]))
+        cases.append(("security-scan-hook: 鎖已 13 小時、ps 不能用 → 不觸發",
+                      p.returncode == 0 and scan.poll() is None and not wait_marker(hs, 1.5)))
+    finally:
+        os.killpg(scan.pid, signal.SIGKILL)
+        scan.wait()
+    # 1b5) 鎖是 symlink、指到的目錄裡有存活的 PID → 照常觸發（由掃描本體移除並告警）
+    hl = new_home("hook-lock-symlink")
+    target = os.path.join(hl, "elsewhere")
+    os.makedirs(target)
+    with open(os.path.join(target, "pid"), "w") as f:
+        f.write(str(os.getpid()))
+    os.symlink(target, os.path.join(hl, ".claude", ".security-scan.lock"))
+    set_ts(hl, ".security-scan-last-run", 100000)
+    rc, out, err = run_hook_scan(hl)
+    cases.append(("security-scan-hook: 鎖是 symlink、指到存活的 PID → 照常觸發",
+                  rc == 0 and wait_marker(hl, 5.0)))
+    limits = [re.findall(r"^HARD_STALE_SECONDS=(.+)$", open(os.path.join(ROOT, n), encoding="utf-8").read(), re.M)
+              for n in ("security-scan.sh", "security-scan-hook.sh")]
+    cases.append(("security-scan-hook: 鎖的硬上限與 security-scan.sh 相同", len(limits[0]) == 1 and limits[0] == limits[1]))
+
     # 1c) 鎖存在但 owner 已死 → 照常觸發（死鎖不得永久阻擋）
     h1c = new_home("hook-lock-dead")
     lock = os.path.join(h1c, ".claude", ".security-scan.lock")

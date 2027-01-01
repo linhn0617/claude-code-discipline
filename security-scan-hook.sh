@@ -41,14 +41,30 @@ fi
 # 換來一整天沒有供應鏈掃描，且完全無聲。
 # 「正在跑」改用鎖目錄判斷（owner PID 還活著才算），這才是它真正要表達的狀態。
 LOCK_DIR="$HOME/.claude/.security-scan.lock"
+# 與 security-scan.sh 的同名常數相同。掃描被強制終止會留下鎖，鎖裡的 PID 之後可能被別的長駐程式用到；
+# 只看 PID 是否活著，就會一直當成「正在跑」而不再啟動掃描，掃描本體的硬上限也沒機會生效。
+# 超過上限時再看那個 PID 是不是掃描本身：掃到一半電腦睡眠過夜，鎖會超過上限但掃描還活著，這時再啟動一份，
+# 兩份會互相刪掉對方的鎖和暫存檔。
+HARD_STALE_SECONDS=$((12 * 3600))
 _scan_running() {
+  # 鎖是 symlink 就照常啟動：掃描本體會移除它並告警；跟著它讀會把別處的 PID 當成掃描，一直不啟動
+  [ -L "$LOCK_DIR" ] && return 1
   [ -d "$LOCK_DIR" ] || return 1
-  local pid
+  local pid mtime cmd
   pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
   esac
-  kill -0 "$pid" 2>/dev/null
+  kill -0 "$pid" 2>/dev/null || return 1
+  # 先試 -c：BSD stat 不認得它、直接失敗；GNU 的 -f 是別的意思，會印出一堆檔案系統資訊。讀不到就當 0（視為過期）
+  mtime=$(stat -c %Y "$LOCK_DIR" 2>/dev/null || stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)
+  [ $((NOW - mtime)) -le "$HARD_STALE_SECONDS" ] && return 0
+  # debt: 沒有 ps（精簡的 Linux）就查不出來，當作還在跑；若要支援那種環境，改讀 /proc/<pid>/cmdline
+  cmd=$(ps -ww -p "$pid" -o args= 2>/dev/null)
+  case "$cmd" in
+    ''|*security-scan.sh*) return 0 ;;
+  esac
+  return 1
 }
 # 2026-08-05:時間戳檔內容進算術前必先驗證為純十進位。bash 對 $(( )) 內的
 # 字串會遞迴求值,內容如 a[$(cmd)] 會執行 cmd(bash 3.2.57 實測確認),
