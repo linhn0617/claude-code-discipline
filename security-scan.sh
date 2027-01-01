@@ -59,6 +59,7 @@ _lock_mtime() {
 
 _lock_owner_alive() {
   local pid
+  [ -f "$LOCK_DIR/pid" ] || return 1   # 是 FIFO 時 cat 會一直等
   pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;   # 沒有 PID 或格式不對 → 當作死的
@@ -112,6 +113,11 @@ _mark_writable() { [ ! -e "$LOCK_MARK" ] && [ ! -L "$LOCK_MARK" ] || { [ -f "$LO
 if [ -L "$LOCK_DIR" ]; then
   rm -f "$LOCK_DIR" 2>/dev/null
   _SYMLINK_FOUND="${LOCK_DIR} "   # 取鎖後的告警段會一併報出
+elif [ -f "$LOCK_DIR" ] || [ -p "$LOCK_DIR" ] || [ -S "$LOCK_DIR" ] || [ -b "$LOCK_DIR" ] || [ -c "$LOCK_DIR" ]; then
+  # 一般檔、FIFO 等：mkdir 永遠失敗、陳舊鎖回收又只認目錄，不移除就每次都無聲結束。
+  # 不寫成「存在而且不是目錄」：別的掃描剛好在兩次檢查之間放掉鎖，就會誤報
+  rm -f "$LOCK_DIR" 2>/dev/null
+  _SYMLINK_FOUND="${LOCK_DIR} "
 fi
 if ! acquire_lock; then
   if [ -n "${_SYMLINK_FOUND:-}" ] && _mark_writable; then
@@ -181,7 +187,7 @@ for _req in find grep sed tee tr; do   # alert() 用 tee，缺席會讓所有告
 done
 
 if [ -n "${_SYMLINK_FOUND:-}" ]; then
-  alert "狀態檔曾是 symlink，已移除（可能是攻擊或誤設）：${_SYMLINK_FOUND}"
+  alert "狀態檔曾是 symlink，或掃描鎖不是目錄，已移除（可能是攻擊或誤設）：${_SYMLINK_FOUND}"
 fi
 if [ -n "$_MARK_ODD" ]; then
   alert "掃描標記檔不是一般檔（目錄或特殊檔，未讀取、未刪除，請人工檢查）：$_MARK_ODD"

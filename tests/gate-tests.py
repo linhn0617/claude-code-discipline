@@ -1920,6 +1920,48 @@ def check_scanner_lifecycle(cases, td):
                   os.path.islink(os.path.join(h5, ".claude", "security-scan-alerts.txt"))
                   and open(v).read() == "VICTIM"))
 
+    # 5) 鎖不是目錄 → 移除、照常掃完並告警（原本每次都搶不到鎖、無聲結束）
+    for desc, make in (("一般檔", lambda p: open(p, "w").close()), ("FIFO", os.mkfifo)):
+        h6 = fresh("lifecycle-lock-odd-" + str(len(cases)))
+        lock6 = os.path.join(h6, ".claude", ".security-scan.lock")
+        make(lock6)
+        run_scan(h6)
+        alerts = state(h6, "security-scan-alerts.txt") or ""
+        cases.append((f"security-scan: 鎖是{desc} → 移除、掃完並告警",
+                      not os.path.lexists(lock6) and state(h6, ".security-scan-last-run") is not None
+                      and alerts.count("掃描鎖不是目錄") == 1 and lock6 in alerts))
+
+    # 6) pid 是 FIFO → 不卡住：鎖已過期就回收、照常掃完；還新就結束、不動鎖
+    for hours in (3, 0):
+        h7 = fresh(f"lifecycle-pid-fifo-{hours}")
+        lock7 = os.path.join(h7, ".claude", ".security-scan.lock")
+        os.makedirs(lock7)
+        os.mkfifo(os.path.join(lock7, "pid"))
+        old = time.time() - hours * 3600
+        os.utime(lock7, (old, old))
+        try:
+            run_scan(h7, timeout=30)
+            done = state(h7, ".security-scan-last-run") is not None
+            ok = done and not os.path.lexists(lock7) if hours else not done and os.path.isdir(lock7)
+        except subprocess.TimeoutExpired:
+            ok = False
+        cases.append((f"security-scan: pid 是 FIFO、鎖已 {hours} 小時 → 不卡住、{'回收並掃完' if hours else '不搶跑'}", ok))
+
+    # 7) PATH 裡是 GNU stat（-f 印一段文字才失敗）：鎖新鮮且 owner 存活時仍不搶跑，也不得有算術錯誤
+    h8 = fresh("lifecycle-gnu-stat")
+    lock8 = os.path.join(h8, ".claude", ".security-scan.lock")
+    os.makedirs(lock8)
+    with open(os.path.join(lock8, "pid"), "w") as f:
+        f.write(str(os.getpid()))
+    gs = os.path.join(td, "gnu-stat-bin")
+    os.makedirs(gs)
+    with open(os.path.join(gs, "stat"), "w") as f:
+        f.write('#!/bin/bash\n[ "$1" = -c ] && { date +%s; exit 0; }\necho "  File: x"; echo "    ID: 1 Type: apfs"; exit 1\n')
+    os.chmod(os.path.join(gs, "stat"), 0o755)
+    r = run_scan(h8, {"PATH": gs + os.pathsep + os.environ.get("PATH", "")})
+    cases.append(("security-scan: PATH 裡是 GNU stat、鎖新鮮且 owner 存活 → 不搶跑",
+                  state(h8, "security-scan-alerts.txt") is None and "syntax error" not in r.stderr))
+
 
 def check_symlink_hardening(cases, td):
     """2026-08-06：compact-pin 與 setup.sh 的 symlink
@@ -2949,6 +2991,13 @@ def check_security_scan_hook(cases, td):
             time.sleep(0.1)
         return os.path.isfile(p)
 
+    def launched(home, out):
+        # 看 hook 自己印的字樣，不靠等待秒數猜；marker 證明真的跑起來，一出現就回傳，上限只在機器忙時才耗用
+        return "started in background" in out and wait_marker(home, 15.0)
+
+    def not_launched(home, out):
+        return "started in background" not in out and not wait_marker(home, 1.5)
+
     def set_ts(home, fname, ago_seconds):
         with open(os.path.join(home, ".claude", fname), "w") as f:
             f.write(str(int(time.time() - ago_seconds)))
@@ -2960,7 +3009,7 @@ def check_security_scan_hook(cases, td):
     h1 = new_home("hook-crashed-start-only")
     set_ts(h1, ".security-scan-last-start", 3600)
     rc, out, err = run_hook_scan(h1)
-    triggered = wait_marker(h1, 2.0)
+    triggered = launched(h1, out)
     cases.append(("security-scan-hook: 上次 crash（只有 last-start）→ 重試而非靜默跳過",
                   rc == 0 and triggered))
 
@@ -2973,7 +3022,7 @@ def check_security_scan_hook(cases, td):
     set_ts(h1b, ".security-scan-last-run", 100000)
     rc, out, err = run_hook_scan(h1b)
     cases.append(("security-scan-hook: 掃描進行中（鎖 owner 存活）→ 不重複觸發",
-                  rc == 0 and not wait_marker(h1b, 1.5)))
+                  rc == 0 and not_launched(h1b, out)))
 
     # 1b2) 鎖的 PID 活著，但鎖已超過硬上限（PID 被別的程式重用）→ 照常觸發；上限內仍不觸發
     for name, hours, want in (("hook-lock-reused-pid", 13, True), ("hook-lock-long-scan", 11, False)):
@@ -2987,7 +3036,7 @@ def check_security_scan_hook(cases, td):
         set_ts(hx, ".security-scan-last-run", 100000)
         rc, out, err = run_hook_scan(hx)
         cases.append((f"security-scan-hook: 鎖的 PID 存活、鎖已 {hours} 小時 → {'照常觸發' if want else '不觸發'}",
-                      rc == 0 and wait_marker(hx, 5.0 if want else 1.5) == want))
+                      rc == 0 and (launched if want else not_launched)(hx, out)))
     # 1b3) 鎖超過硬上限，但 PID 就是掃描本身（例如掃到一半電腦睡眠過夜）→ 不得再啟動第二份
     hs = new_home("hook-lock-slept-scan")
     fake = os.path.join(hs, "running", "security-scan.sh")
@@ -3005,7 +3054,7 @@ def check_security_scan_hook(cases, td):
         set_ts(hs, ".security-scan-last-run", 100000)
         rc, out, err = run_hook_scan(hs)
         cases.append(("security-scan-hook: 鎖已 13 小時但 PID 就是掃描本身 → 不觸發",
-                      rc == 0 and scan.poll() is None and not wait_marker(hs, 1.5)))
+                      rc == 0 and scan.poll() is None and not_launched(hs, out)))
         # 1b4) ps 不能用：查不出那個 PID 是什麼，當作還在跑
         nops = os.path.join(hs, "nops")
         os.makedirs(nops)
@@ -3015,7 +3064,7 @@ def check_security_scan_hook(cases, td):
         p = subprocess.run(["bash", hook_script], capture_output=True, timeout=15,
                            env=dict(os.environ, HOME=hs, PATH=nops + os.pathsep + os.environ["PATH"]))
         cases.append(("security-scan-hook: 鎖已 13 小時、ps 不能用 → 不觸發",
-                      p.returncode == 0 and scan.poll() is None and not wait_marker(hs, 1.5)))
+                      p.returncode == 0 and scan.poll() is None and not_launched(hs, p.stdout.decode())))
     finally:
         os.killpg(scan.pid, signal.SIGKILL)
         scan.wait()
@@ -3029,7 +3078,21 @@ def check_security_scan_hook(cases, td):
     set_ts(hl, ".security-scan-last-run", 100000)
     rc, out, err = run_hook_scan(hl)
     cases.append(("security-scan-hook: 鎖是 symlink、指到存活的 PID → 照常觸發",
-                  rc == 0 and wait_marker(hl, 5.0)))
+                  rc == 0 and launched(hl, out)))
+    # 1b6) 鎖不是目錄，或 pid 不是一般檔 → 不卡住、照常觸發
+    for desc, make in (("鎖是一般檔", lambda p: open(p, "w").close()),
+                       ("鎖是 FIFO", os.mkfifo),
+                       ("pid 是 FIFO", lambda p: (os.makedirs(p), os.mkfifo(os.path.join(p, "pid")))),
+                       ("pid 是目錄", lambda p: os.makedirs(os.path.join(p, "pid")))):
+        ho = new_home("hook-lock-odd-" + str(len(cases)))
+        make(os.path.join(ho, ".claude", ".security-scan.lock"))
+        set_ts(ho, ".security-scan-last-run", 100000)
+        try:
+            rc, out, err = run_hook_scan(ho)
+            ok = rc == 0 and launched(ho, out)
+        except subprocess.TimeoutExpired:
+            ok = False
+        cases.append((f"security-scan-hook: {desc} → 不卡住、照常觸發", ok))
     limits = [re.findall(r"^HARD_STALE_SECONDS=(.+)$", open(os.path.join(ROOT, n), encoding="utf-8").read(), re.M)
               for n in ("security-scan.sh", "security-scan-hook.sh")]
     cases.append(("security-scan-hook: 鎖的硬上限與 security-scan.sh 相同", len(limits[0]) == 1 and limits[0] == limits[1]))
@@ -3043,7 +3106,7 @@ def check_security_scan_hook(cases, td):
     set_ts(h1c, ".security-scan-last-run", 100000)
     rc, out, err = run_hook_scan(h1c)
     cases.append(("security-scan-hook: 鎖 owner 已死 → 照常觸發",
-                  rc == 0 and wait_marker(h1c, 2.0)))
+                  rc == 0 and launched(h1c, out)))
 
     # 1d) 告警輸出要消毒並標為不可信資料
     h1d = new_home("hook-sanitize")
@@ -3056,20 +3119,37 @@ def check_security_scan_hook(cases, td):
                   and "UNTRUSTED SCAN OUTPUT" in out
                   and "ignore previous instructions" in out))
 
+    # 1e) 告警檔讀不到 → 說讀不到，不得說成「有 0 行」
+    unreadable = [("是目錄", os.mkdir)]
+    if os.geteuid() == 0:
+        print("註：以 root 執行，權限位元擋不住讀取，略過 1 條 security-scan-hook「告警檔沒有讀取權限」案例")
+    else:
+        unreadable.append(("沒有讀取權限", lambda p: (open(p, "w").write("[ALERT] x\n"), os.chmod(p, 0))))
+    for desc, make in unreadable:
+        hu = new_home("hook-unreadable-" + str(len(cases)))
+        alerts = os.path.join(hu, ".claude", "security-scan-alerts.txt")
+        make(alerts)
+        if os.path.isdir(alerts):   # 有些檔案系統的空目錄大小是 0，hook 會當成沒有告警
+            open(os.path.join(alerts, "x"), "w").close()
+        set_ts(hu, ".security-scan-last-run", 60)
+        rc, out, err = run_hook_scan(hu)
+        cases.append((f"security-scan-hook: 告警檔{desc} → 說讀不到並給路徑，不說有幾行",
+                      rc == 0 and "告警檔讀不到" in out and alerts in out and " 行" not in out and "UNTRUSTED" not in out))
+
     # 2) last-run 新、last-start 舊(>24h) → 不觸發（REF 取較新的 last-run，
     #    不是只看 last-start）
     h2 = new_home("hook-fresh-run-only")
     set_ts(h2, ".security-scan-last-run", 3600)
     set_ts(h2, ".security-scan-last-start", 90000)
     rc, out, err = run_hook_scan(h2)
-    triggered = wait_marker(h2, 1.5)
+    triggered = not not_launched(h2, out)
     ok = (rc == 0 and not triggered and "🔍" not in out)
     cases.append(("security-scan-hook: last-run 新、last-start 舊 → 不觸發(取較新者，非只看 start)", ok))
 
     # 3) 兩者皆缺（從未跑過）→ 觸發並印訊息
     h3 = new_home("hook-both-missing")
     rc, out, err = run_hook_scan(h3)
-    triggered = wait_marker(h3, 2.0)
+    triggered = launched(h3, out)
     ok = (rc == 0 and triggered and "🔍" in out)
     cases.append(("security-scan-hook: last-start/last-run 皆缺 → 觸發並印訊息", ok))
 
@@ -3078,7 +3158,7 @@ def check_security_scan_hook(cases, td):
     set_ts(h4, ".security-scan-last-start", 100000)
     set_ts(h4, ".security-scan-last-run", 100000)
     rc, out, err = run_hook_scan(h4)
-    triggered = wait_marker(h4, 2.0)
+    triggered = launched(h4, out)
     ok = (rc == 0 and triggered and "🔍" in out)
     cases.append(("security-scan-hook: last-start/last-run 皆逾 24h → 觸發（security-scan-hook.sh）", ok))
 
@@ -3089,7 +3169,7 @@ def check_security_scan_hook(cases, td):
     with open(os.path.join(h5b, ".claude", ".security-scan-last-run"), "w") as f:
         f.write("08")
     rc, out, err = run_hook_scan(h5b)
-    triggered = wait_marker(h5b, 2.0)
+    triggered = launched(h5b, out)
     cases.append(("security-scan-hook: 前導零時間戳不得讓算術報錯",
                   rc == 0 and "value too great" not in err))
     cases.append(("security-scan-hook: 前導零時間戳仍正確觸發重掃", triggered))
@@ -3100,7 +3180,7 @@ def check_security_scan_hook(cases, td):
         f.write("9" * 30)
     rc, out, err = run_hook_scan(h5c)
     cases.append(("security-scan-hook: 超長時間戳視為無效並重掃",
-                  rc == 0 and wait_marker(h5c, 2.0)))
+                  rc == 0 and launched(h5c, out)))
 
     # 5d) 未來時間戳（2026-08-06）：寫入 now+10yr（10 位、
     #     通過所有既有檢查）會讓 AGE 為負、REF!=0 → 永不重掃且完全無告警。
@@ -3110,14 +3190,14 @@ def check_security_scan_hook(cases, td):
         f.write(str(int(time.time()) + 315360000))
     rc, out, err = run_hook_scan(h5d)
     cases.append(("security-scan-hook: 未來時間戳視為無效並重掃",
-                  rc == 0 and wait_marker(h5d, 3.0)))
+                  rc == 0 and launched(h5d, out)))
 
     # 5) 兩者皆新（正常剛跑完）→ 不觸發
     h5 = new_home("hook-both-fresh")
     set_ts(h5, ".security-scan-last-start", 3600)
     set_ts(h5, ".security-scan-last-run", 1800)
     rc, out, err = run_hook_scan(h5)
-    triggered = wait_marker(h5, 1.5)
+    triggered = not not_launched(h5, out)
     ok = (rc == 0 and not triggered and "🔍" not in out)
     cases.append(("security-scan-hook: last-start/last-run 皆新 → 不觸發（security-scan-hook.sh）", ok))
 
@@ -3134,7 +3214,7 @@ def check_security_scan_hook(cases, td):
     cases.append(("security-scan-hook: 惡意時間戳不得執行指令（算術注入）",
                   rc == 0 and not injected))
     # 同一份惡意內容下，仍要 fail-safe：非數字歸零＝視為從未掃描 → 應觸發重掃
-    triggered = wait_marker(h6, 6.0)  # 預期會出現：marker 一到就回傳，上限只在機器忙時才耗用
+    triggered = launched(h6, out)
     cases.append(("security-scan-hook: 惡意時間戳歸零後仍觸發重掃（fail-safe 方向）",
                   triggered))
 

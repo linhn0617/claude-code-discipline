@@ -51,6 +51,7 @@ _scan_running() {
   [ -L "$LOCK_DIR" ] && return 1
   [ -d "$LOCK_DIR" ] || return 1
   local pid mtime cmd
+  [ -f "$LOCK_DIR/pid" ] || return 1   # 是 FIFO 時 cat 會一直等，整個 hook 卡到逾時
   pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
   case "$pid" in
     ''|*[!0-9]*) return 1 ;;
@@ -59,7 +60,8 @@ _scan_running() {
   # 先試 -c：BSD stat 不認得它、直接失敗；GNU 的 -f 是別的意思，會印出一堆檔案系統資訊。讀不到就當 0（視為過期）
   mtime=$(stat -c %Y "$LOCK_DIR" 2>/dev/null || stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)
   [ $((NOW - mtime)) -le "$HARD_STALE_SECONDS" ] && return 0
-  # debt: 沒有 ps（精簡的 Linux）就查不出來，當作還在跑；若要支援那種環境，改讀 /proc/<pid>/cmdline
+  # debt: ps 查不出來就當作還在跑：沒有 ps（精簡的 Linux），或 Linux 上那個 PID 已變成別的程式的執行緒編號
+  # （kill -0 成功、ps -p 查不到），後者會一直不啟動掃描。若這兩種情況變常見，改讀 /proc/<pid>/cmdline
   cmd=$(ps -ww -p "$pid" -o args= 2>/dev/null)
   case "$cmd" in
     ''|*security-scan.sh*) return 0 ;;
@@ -112,11 +114,16 @@ if [ -s "$ALERTS" ]; then
   # awk 缺席或中途失敗就不用它的輸出，照原順序印，免得少掉告警
   _sorted=""
   [ -n "$_body" ] && { _sorted=$(printf '%s\n' "$_body" | _triage 2>/dev/null) || _sorted=""; }
+  if [ -z "$_body" ] && { [ ! -f "$ALERTS" ] || ! ( : < "$ALERTS" ) 2>/dev/null; }; then
+    echo "⚠️  供應鏈掃描告警檔讀不到（沒有讀取權限，或不是一般檔），這次沒有顯示告警，請自己檢查：$ALERTS"
+    echo ""
+    exit 0
+  fi
   if [ -z "$_body" ]; then
-    # 沒有 tr（或檔案讀不到、只有控制字元）：不把沒剝掉控制字元的內容印進對話，只說有幾行、請人自己看
+    # 沒有 tr（或只有控制字元）：不把沒剝掉控制字元的內容印進對話，只說有幾行、請人自己看
     _n=0
     while IFS= read -r _line || [ -n "$_line" ]; do _n=$((_n + 1)); done 2>/dev/null < "$ALERTS"
-    echo "⚠️  供應鏈掃描告警檔有 $_n 行，但無法安全顯示（缺少 tr、檔案讀不到，或內容只有控制字元），請自己打開檔案看：$ALERTS"
+    echo "⚠️  供應鏈掃描告警檔有 $_n 行，但無法安全顯示（缺少 tr，或內容只有控制字元），請自己打開檔案看：$ALERTS"
     echo ""
     exit 0
   fi

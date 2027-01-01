@@ -34,7 +34,7 @@ The idea is to rely on structure instead of on the model being careful:
 | `CLAUDE.md` | Routing table and hard rules, loaded every session and kept under 60 lines. |
 | `rules/*.md` | When to delegate, when work counts as finished, how to treat untrusted content, an engineering contract. |
 | `reference/delegation-templates.md` | Eight prompt templates for handing work to subagents. |
-| `tests/gate-tests.py` | Regression tests for the hooks: 1,693 cases on macOS as of 2027-01-01, the known bypasses included. |
+| `tests/gate-tests.py` | Regression tests for the hooks: 1,704 cases on macOS as of 2027-01-01, the known bypasses included. |
 
 ## Platforms and requirements
 
@@ -47,7 +47,7 @@ Environments the regression tests were run in (2027-01-01). Every case that ran 
 | Debian 13 container (arm64) | 5.2.37 | 3.13 | Same |
 | Ubuntu 22.04 container (arm64) | 5.1.16 | 3.10 | Same |
 
-Run as root, the containers also skip 3 cases that depend on file permissions to cause a failure. They also skip 21 cases that need other locales (`ja_JP.eucJP`, for example). Every skip prints a line.
+Run as root, the containers also skip 4 cases that depend on file permissions to cause a failure. They also skip 21 cases that need other locales (`ja_JP.eucJP`, for example). Every skip prints a line.
 
 - **Not verified:** WSL, x86_64, Alpine (no bash by default), python 3.9 and older. The part of the supply-chain scan that reads audit results (counting vulnerabilities, raising alerts from them, writing the cache) has not been run on Linux; one case for the merge rule that does not need `jq` has.
 - **Required:** `/bin/bash`, `python3`, `git`, and the usual `grep`, `sed`, `awk`, `find`, `stat`, `date` (BSD or GNU).
