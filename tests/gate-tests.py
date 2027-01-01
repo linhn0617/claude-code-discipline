@@ -4350,7 +4350,11 @@ def check_failopen_log(cases, td):
     vcase("輸入是陣列", "[]", ["crash"], rc_want=1)
     vcase("輸入不是 JSON", "not-json{{{", ["bad_input"])
     vcase("沒給 transcript", {}, ["transcript_missing"])
-    vcase("transcript 不存在", stop(os.path.join(base, "nope")), ["transcript_missing"])
+    vcase("transcript 是目錄", stop(repo), ["transcript_missing"])
+    dangling = os.path.join(base, "dangling.jsonl")
+    os.symlink(os.path.join(base, "nope"), dangling)
+    vcase("transcript 是失效的 symlink", stop(dangling), ["transcript_missing"])
+    vcase("transcript 檔名過長", stop(os.path.join(base, "n" * 300)), ["transcript_missing"])
     vcase("transcript 是空的", stop(transcript([])), ["transcript_missing"])
     vcase("transcript 有壞行", stop(transcript(ask, raw="{bad\n")), ["transcript_bad_line"])
     vcase("transcript 結構異常", stop(transcript(ask, raw="[1]\n")), ["transcript_error"])
@@ -4421,6 +4425,7 @@ def check_failopen_log(cases, td):
         ("cwd 是 bare repo＋worktree 的專案根", stop(transcript(ask), cwd=bareroot), False),
         ("壞行在更早的回合", stop(transcript(ask, raw="{bad\n" + json.dumps(dict(v_user(), timestamp=TS)) + "\n")), False),
         ("transcript 尾端空白行", stop(transcript(ask, raw="\n")), False),
+        ("有給 transcript 路徑但檔案不存在（claude -p --no-session-persistence）", stop(os.path.join(base, "nope")), False),
         ("改碼後有跑測試", stop(transcript([v_user(), v_asst(v_edit()), v_asst(v_bash("pytest -q"))])), False),
         ("改碼未驗證而擋下", stop(transcript([v_user(), v_asst(v_edit())])), True),
         ("有壞行但最後擋下", stop(transcript([v_user(), v_asst(v_edit())], raw="{bad\n")), True),

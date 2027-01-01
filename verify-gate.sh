@@ -73,7 +73,18 @@ if data.get("stop_hook_active"):
 
 tp = data.get("transcript_path", "")
 if not tp or not os.path.isfile(tp):
-    FAILOPEN.add("transcript_missing")
+    # 有給路徑而檔案不存在 → 放行但不記。`claude -p --no-session-persistence` 不存 transcript，
+    # 每次收工都會這樣，記了會蓋掉真的故障。沒給路徑、不是一般檔、沒權限等其餘情況照記。
+    absent = False
+    if tp:
+        try:
+            os.lstat(tp)   # 不跟隨 symlink：失效的 symlink 仍算有東西，照記
+        except FileNotFoundError:
+            absent = True
+        except Exception:
+            pass
+    if not absent:
+        FAILOPEN.add("transcript_missing")
     allow()
 
 CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".php", ".rb",

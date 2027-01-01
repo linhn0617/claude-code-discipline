@@ -34,7 +34,7 @@ The idea is to rely on structure instead of on the model being careful:
 | `CLAUDE.md` | Routing table and hard rules, loaded every session and kept under 60 lines. |
 | `rules/*.md` | When to delegate, when work counts as finished, how to treat untrusted content, an engineering contract. |
 | `reference/delegation-templates.md` | Eight prompt templates for handing work to subagents. |
-| `tests/gate-tests.py` | Regression tests for the hooks: 1,704 cases on macOS as of 2027-01-01, the known bypasses included. |
+| `tests/gate-tests.py` | Regression tests for the hooks: 1,707 cases on macOS as of 2027-01-02, the known bypasses included. |
 
 ## Platforms and requirements
 
@@ -105,7 +105,7 @@ The gate counts a subagent run as verification only when its type is exactly `ve
 ## Limits
 
 - **Rules are probabilistic.** They work against content that plainly tells the model to do something harmful. They give no guarantee against a carefully built injection. Where a structural defence exists (read-only agents, tool allowlists, deny rules, hooks), use it and do not rely on rules alone.
-- **The hooks let things through when they cannot decide.** `verify-gate` and `read-gate` record the reason locally (see below). Nothing is recorded when a hook is killed by its timeout, is never called, or cannot write the record. No warning does not mean all is well.
+- **The hooks let things through when they cannot decide.** `verify-gate` and `read-gate` record the reason locally (see below). Nothing is recorded when a hook is killed by its timeout, is never called, or cannot write the record, or when nothing exists at the transcript path given to `verify-gate`. No warning does not mean all is well.
 - **`permissions.ask` has a known upstream bug in auto mode** (observed 2026-08-15; see `rules/security.md` §5 and anthropics/claude-code#83766): an action that matches an ask rule may run with no prompt. For real red lines use `deny` or a hook.
 - This setup helps with execution quality: missed steps, wrong steps, claiming to be done. It does not help with vague requirements or questions of taste. `rules/judgment.md` §6 says what to do with those.
 
@@ -116,7 +116,7 @@ The gate counts a subagent run as verification only when its type is exactly `ve
 - **`read-gate`** stops common commands from reading a large file whole, and `head`/`tail` ranges above the same threshold. Paged reads, pipelines that filter, and output redirection still work. The script header lists what it does not catch (one-liners in `sed`, `awk`, `python`).
 - **Supply-chain scan**: see the next section.
 - **Skill check** compares enabled skill names with archived ones. Set `SKILL_INTEGRITY_WATCH` to watch one more skill that has no archived copy of the same name.
-- **Fail-open log.** When `verify-gate` or `read-gate` lets something through because it could not decide, it appends a line to `~/.local/state/claude-gates/failopen.log`: time, hook name and a fixed code, with no command, path or conversation text. The skill check shows the count for the last 7 days at session start. `safety-gate` does not write to this log.
+- **Fail-open log.** When `verify-gate` or `read-gate` lets something through because it could not decide, it appends a line to `~/.local/state/claude-gates/failopen.log`: time, hook name and a fixed code, with no command, path or conversation text. The skill check shows the count for the last 7 days at session start. `safety-gate` does not write to this log. When `verify-gate` is given a transcript path and nothing exists there, it lets the stop through without logging it, because `claude -p --no-session-persistence` saves no transcript and would add a line on every run. The cost is that a wrong transcript path in a normal session is not reported either.
 
 ## What the scan does
 

@@ -84,7 +84,7 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
 - **hooks 是 regex 層**：擋的是 agent 日常會意外寫出的形態，不是 sandbox。
   測試末行標明已知缺口的數量與範圍。
 - **hooks 判不出來時會放行**：驗證門與大檔門會把原因記在本機（見下方「Hook 行為」），
-  但逾時被終止、根本沒被呼叫、或紀錄寫不進去時不會有紀錄；沒看到提示不等於正常。
+  但逾時被終止、根本沒被呼叫、紀錄寫不進去、或驗證門收到的 transcript 路徑上沒有任何東西時不會有紀錄；沒看到提示不等於正常。
 - **`permissions.ask` 在 auto mode 下有已知上游 bug**（2026-08-15 實測，
   詳見 `rules/security.md` §5 與 anthropics/claude-code#83766）：命中 ask
   規則的動作可能零提示直接執行。真紅線用 `deny` 或 hook，別依賴 ask。
@@ -138,7 +138,9 @@ tests/gate-tests.py       hooks 的回歸測試（含刻意保留的已知繞法
   一個未留同名歸檔項目的 skill。
 - **放行紀錄**：驗證門與大檔門因故障判不出來而放行時，在
   `~/.local/state/claude-gates/failopen.log` 記一行時間、hook 名與固定代碼，不含指令、路徑或
-  對話內容；Skill 檢查在開場顯示近 7 天的次數。安全門目前不寫這份紀錄。
+  對話內容；Skill 檢查在開場顯示近 7 天的次數。安全門目前不寫這份紀錄。驗證門收到 transcript
+  路徑但那裡沒有任何東西時，放行而不記：`claude -p --no-session-persistence` 不存 transcript，記了每次
+  執行都會多一行。代價是一般對話的 transcript 路徑若出錯，也不會有紀錄。
 
 ## 維護原則
 
