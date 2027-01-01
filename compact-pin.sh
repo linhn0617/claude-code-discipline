@@ -32,7 +32,7 @@ if not sid:
 flag_dir = os.path.expanduser("~/.claude/.compact-flags")
 flag = os.path.join(flag_dir, sid)
 
-# 2026-08-06(codex 第二輪)：目錄層 symlink 檢查要在**兩個分支之前**做。
+# 2026-08-06：目錄層 symlink 檢查要在**兩個分支之前**做。
 # 舊版只在 PostCompact 分支檢查，UserPromptSubmit 仍會沿著被換掉的
 # .compact-flags 讀取攻擊者放的檔案並注入 context（O_NOFOLLOW 只保護
 # 最後一段路徑，保護不了中間的目錄）。

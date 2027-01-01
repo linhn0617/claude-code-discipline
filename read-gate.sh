@@ -14,7 +14,7 @@
 # 分段讀)。放行不管:含管線 | 的段(cat f | grep 是 targeted read,同 Spotify shunt
 # 的判準)、含輸出重導向 > 或 heredoc 的段(那是寫檔或組稿,不進 context)。輸入重導向 < 檔
 # 自 2026-10-20 起把來源檔當讀取對象(cat 有檔案參數時忽略 stdin,則以參數為準)。
-# 同日 verifier 二輪修補:輸入改走 fd3(同 safety-gate,>1MB 指令不再撞 ARG_MAX 回
+# 同日修補:輸入改走 fd3(同 safety-gate,>1MB 指令不再撞 ARG_MAX 回
 # exit 126)、--lines= 誤判成 bytes、env/子 shell 括號包裹。
 # 仍是 debt(tests 的 KNOWN_GAP_READ_CASES 機械化記錄):sed/awk/python/xargs 一行流
 # 整檔讀未攔——需要時再比照 safety-gate 的段首錨定擴充。路徑解析:~ 與 $VAR 展開後
@@ -79,7 +79,7 @@ if not isinstance(data, dict):
 
 MAX_BYTES = 100_000
 MAX_LINES = 1000
-# 2026-10-20:拿掉「≤25KB 免數行」的捷徑(codex 全面 review:3000 行短 ID 只有 6KB 就整檔
+# 2026-10-20:拿掉「≤25KB 免數行」的捷徑(3000 行短 ID 只有 6KB 就整檔
 # 讀入)。改成所有 ≤100KB 的檔都數行,數到第 MAX_LINES+1 行就停,成本可忽略。
 
 
@@ -93,14 +93,14 @@ def too_big(path):
             FAILOPEN.add("stat_error")
         return None
     # 2026-10-20:只檢查一般檔。FIFO／字元裝置(/dev/zero)的 size 是 0,第一版拿掉小檔捷徑後
-    # 會被打開數行而卡到 hook 逾時(verifier 實測 FIFO 卡 10 秒)。
+    # 會被打開數行而卡到 hook 逾時(實測 FIFO 卡 10 秒)。
     if not stat.S_ISREG(st.st_mode):
         return None
     size = st.st_size
     lines = None
     if size <= MAX_BYTES:
         # 只在「大小未超標、要靠行數判定」時才數行;超大檔(GB 級)直接走大小判定,
-        # 避免數行本身跑到 hook timeout 反而 fail-open 放行(codex 複審 P1 修正)
+        # 避免數行本身跑到 hook timeout 反而 fail-open 放行
         try:
             with open(path, "rb") as f:
                 lines = 0
@@ -196,7 +196,7 @@ def parse_count(prog, val):
 PROG_HINT = re.compile(r"(?:^|[\s/(){}\\])(?:cat|less|more|bat|head|tail)(?=[\s<]|$)")  # 含 \cat(跳過 alias 的寫法)
 SEG_CAP = 50_000  # 超長段只解析前 50k 字元(檔名在 50k 字元之後的指令不存在於實務)
 
-# 2026-10-20:輸入重導向 `< 檔`/`0<檔` 會把整檔送進指令(codex 全面 review:`cat < 大檔`
+# 2026-10-20:輸入重導向 `< 檔`/`0<檔` 會把整檔送進指令(`cat < 大檔`
 # 繞過)。抽出來當成讀取對象;heredoc(<<)、process substitution(<( )、含輸出重導向或
 # 管線的段仍照舊放行(不進 context 或屬 targeted read)。
 
@@ -205,7 +205,7 @@ for seg in re.split(r"&&|\|\||[;\n]", cmd):
     seg = seg.strip().lstrip("(").rstrip(")").strip()  # 子 shell 括號包裹
     # 2026-10-20:只導 stderr 的重導向(2>/dev/null、2>>log、2>&1)不影響 stdout 進 context,
     # 先剔除再判斷;剩下仍有 > / 1> / &> 才是 stdout 導走 → 放行。
-    # 2026-10-20 第四輪:值域補 2>&-、2>& 1、>&2/1>&2(stdout 導到 stderr 仍進 context);
+    # 2026-10-20:值域補 2>&-、2>& 1、>&2/1>&2(stdout 導到 stderr 仍進 context);
     # 目標不吃 < >,免得 2>/dev/null<大檔 把 <大檔 一起剔掉。
     seg = re.sub(r"(?:^|(?<=\s))(?:2>>?\s*(?:&\s*\d+|&-|[^\s;&|<>]+)|1?>&2(?!\d))", " ", seg).strip()
     if not seg or "|" in seg or ">" in seg:
@@ -214,8 +214,8 @@ for seg in re.split(r"&&|\|\||[;\n]", cmd):
         continue
     if not PROG_HINT.search(seg[:SEG_CAP]):
         continue
-    # 2026-10-20 第四輪(換路):fd 輸入重導向在斷詞前、用原始字串判斷——數字必須緊貼 < 且前面是
-    # 空白或段首才算 fd(第三輪在 token 上判斷,分不出 `-n 5000 <` 與 `5000<`,把 head -n 5000 < 大檔 放行)。
+    # 2026-10-20:fd 輸入重導向在斷詞前、用原始字串判斷——數字必須緊貼 < 且前面是
+    # 空白或段首才算 fd(在 token 上判斷分不出 `-n 5000 <` 與 `5000<`,會把 head -n 5000 < 大檔 放行)。
     # 0< 正規化成 <;非 0 的 N<檔 不是 stdin,連同目標整個剔除。
     seg = re.sub(r"(?:^|(?<=\s))0<", "<", seg)
     seg = re.sub(r"(?:^|(?<=\s))[1-9]\d*<\s*(?:\"[^\"]*\"|'[^']*'|[^\s<>|;&]+)", " ", seg).strip()

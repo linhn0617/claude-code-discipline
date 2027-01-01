@@ -1,6 +1,6 @@
 #!/bin/bash
-# PreToolUse 安全門(2026-07-05;同日經 codex 對抗審查修補;
-# 2026-07-30 三路 review 四修:rm 白名單錨定+防路徑穿越、git 偵測補路徑前綴、
+# PreToolUse 安全門(2026-07-05;
+# 2026-07-30 四修:rm 白名單錨定+防路徑穿越、git 偵測補路徑前綴、
 # TRUNCATE 補無 TABLE 形式、.env 保護擴為 .env* glob 語意;同日並把輸入
 # 改走 fd3(原 stdin 複製到 fd3,heredoc 餵程式碼),大 payload 不再經
 # 環境變數轉存,避免撞 ARG_MAX 造成 gate fail-open)。
@@ -17,7 +17,7 @@
 # 隨機前綴,無法錨定),但含 .. 的路徑一律先擋;
 # 分段器不解析引號——字串「內」的 | ; && 也會切段,所以引號裡含
 # 「rm -rf」等字樣的 grep alternation/awk 一類指令會被誤擋
-# (2026-07-31 verifier 實測命中;繞法同上:放進檔案跑,或改寫不含該字樣)。
+# (2026-07-31 實測命中;繞法同上:放進檔案跑,或改寫不含該字樣)。
 # Bash 判定採疊加方式：
 # 既有判定原樣保留,新檢查只做疊加——既有的分段方式照跑一遍,新的分段方式再跑一遍,
 # 任一命中就擋。以後改本檔也照這個原則:要放寬既有判定,先證明它不讓任何原本擋得到的
@@ -52,12 +52,12 @@
 # 既有檢查原文不動、先跑;參數(--hard、-f、分支名、檔名)仍分大小寫。git 子命令不折:
 # 實測 `git RESET --hard` 被 git 拒絕(不能作為內建指令處理)。檔名大小寫(cp x .ENV)當時未含,
 # 2026-12-29 起受保護檔名也不分大小寫(見 LOCK_FOLDED)。
-# 2026-12-21 疊加(repo review M1/M2):刪除或還原受保護檔(rm/unlink/shred/trash、git checkout/
+# 2026-12-21 疊加(M1/M2):刪除或還原受保護檔(rm/unlink/shred/trash、git checkout/
 # restore/rm/mv/stash 帶路徑、find -name .env -delete、直譯器 os.remove 等)與清庫清表
 # (Mongo drop/dropDatabase、Laravel migrate:fresh/reset/refresh/rollback 與 db:wipe、Rails/Django/
 # Prisma/TypeORM/Sequelize/Knex/Doctrine/Supabase 的對應指令、DROP SCHEMA、dropdb、Redis FLUSH*)。
 # 既有判定原文不動,細節與刻意不擋的形態見各段註解。
-# 2026-12-21 第三批疊加(code review 第三輪;只修 agent 會自然寫出的 3 條,其餘記為 KNOWN_GAP
+# 2026-12-21 第三批疊加(只修 agent 會自然寫出的 3 條,其餘記為 KNOWN_GAP
 # ——regex 路線擋不完,真正邊界在工具層):(A) 段首 shell 關鍵字(then/do/else/elif/if/while/
 # until/!/time)剝掉後的段另跑一遍全部逐段檢查;(B) 直譯器從 heredoc/here-string 讀程式
 # (python3 - <<'EOF'、node <<'EOF'、python3 <<< "…")時內文跑 -c 版同一組寫入/刪除判定;
@@ -65,7 +65,7 @@
 # 已知效能界線:病態長輸入(十萬行反斜線續行、同一行數千個 heredoc、
 # 大量未閉合的 Schema::table(——每個往後掃 4000 字)分析會變慢;超過 6 秒分析上限時是擋下
 # (fail-closed)不是放行。
-# 2026-12-21 第四批(第三輪 code review 找到 A 的誤擋;只修這條、其餘記 KNOWN_GAP):
+# 2026-12-21 第四批(修 A 的誤擋;只修這條、其餘記 KNOWN_GAP):
 # A 的剝關鍵字額外段改成只從「去掉寫檔 heredoc 內文」的文字產生(cat > x.sh <<'EOF' 內文的
 # then rm -rf dist 不再擋;bash <<'EOF' 這類交給 shell 執行的內文照舊)。
 # 第四批修正:上一句只在整條指令「去掉寫檔 heredoc 內文後」沒有任何 shell 執行訊號時成立;
@@ -101,7 +101,7 @@ def block(msg):
 LOCK_BASES = {"package-lock.json", "composer.lock", "go.sum", "yarn.lock",
               "bun.lockb", "bun.lock", "Cargo.lock", "poetry.lock", "Gemfile.lock",
               "pnpm-lock.yaml", "npm-shrinkwrap.json", "uv.lock", "Pipfile.lock",
-              # 2026-10-20 補（codex 全面 review：硬規則泛稱 lockfile，清單只認 13 個）
+              # 2026-10-20 補（硬規則泛稱 lockfile，清單只認 13 個）
               "Package.resolved", "packages.lock.json", "flake.lock", "gradle.lockfile",
               "pubspec.lock", "Podfile.lock", "mix.lock", "deno.lock", "pdm.lock",
               "conda-lock.yml", "Manifest.toml", "Cartfile.resolved", "shard.lock",
@@ -142,12 +142,12 @@ elif tool == "Bash":
     signal.signal(signal.SIGALRM, _too_slow)
     signal.alarm(6)
     # 逐段檢查:以 && / || / ; / | / 換行 切段,每段獨立判斷。
-    # (codex P1 修正:白名單只對「該段」有效,「安全段 && 危險段」不再整串放行)
+    # (白名單只對「該段」有效,「安全段 && 危險段」不再整串放行)
     # 段首錨定,避免誤擋 commit 訊息、字串裡「提到」危險指令的文字
     # (已知取捨:字串內含 && 接危險指令字樣者仍會誤擋,見檔頭)。
-    # 2026-08-05 補三種 agent 會自然寫出的包裹形態(2026-08-04 三路 review 實測):
+    # 2026-08-05 補三種 agent 會自然寫出的包裹形態(2026-08-04 實測):
     # 裸環境變數前綴 A=1 cmd、sh -c '...' 包裹。
-    # 2026-08-06(codex 第二輪):包裹形態要吃得下選項。bash -lc、time -p、
+    # 2026-08-06:包裹形態要吃得下選項。bash -lc、time -p、
     # sh -c 之後接 exec,實測都能繞過舊版(只認無選項的 sh -c 與裸 time)。
     # 2026-11-17:PFX 是指令名前的路徑前綴。不得以 - 或「名稱=」開頭,所以旗標(-a/xargs)
     # 與指派(A=/env)不會同時被讀成新的段首——這是防 regex 回溯的關鍵,不要改回 (?:\S*/)?。
@@ -171,7 +171,7 @@ elif tool == "Bash":
             + PFX + r"env\s+|" + PFX + r"xargs\s+(?:-\S+\s+)*|"
             r"\w+=\S*\s+|"
             # 路徑前綴：/bin/bash -c、/usr/bin/env sh -c 這類 agent 日常會寫的
-            # 形態，原本沒涵蓋（verifier 2026-08-06 實測全部漏擋；同檔 RM_HEAD
+            # 形態，原本沒涵蓋（2026-08-06 實測全部漏擋；同檔 RM_HEAD
             # 與 GIT_HEAD 早就有 (?:\S*/)? 前綴，這裡漏了）。
             + PFX + r"(?:ba|z|k|da)?sh\s+(?:-\S+\s+)*-\w*c\s+['\"]?|"
             r"time\s+(?:-\S+\s+)*)*")
@@ -213,7 +213,7 @@ elif tool == "Bash":
     # 2026-11-17:旗標迴圈改成每個 token 只有一種讀法(原本 --x 同時符合後兩支、-c 同時
     # 符合第一與第三支,重複旗標時回溯呈指數成長)。語言不變:一串 token,每個要嘛以 - 開頭,
     # 要嘛緊跟在 -c/-C 之後——所以 -c/-C 後面「不是旗標的那一個 token」(含單獨的 -)可有可無。
-    # 不要在這裡用「值長得像 reset/clean」之類的判斷(11-17 第三輪驗收:git -C reset-api
+    # 不要在這裡用「值長得像 reset/clean」之類的判斷(11-17 實測:git -C reset-api
     # reset --hard、git -c clean.requireForce=false clean -fd 因此漏掉)。
     GIT_HEAD = (r"^" + WRAP + r"(?:\S*/)?git\s+"
                 r"(?:-[cC]\s+(?:(?!-\S)\S+\s+)?|-(?![cC]\s)\S+\s+)*")
@@ -292,9 +292,9 @@ elif tool == "Bash":
     # 只擋有寫入跡象的,純讀取的一行流(open('.env').read())仍放行。
     INTERP = re.compile(r"^" + WRAP + r"(?:python3?|perl|ruby|node|deno)\s+-\w*[ce]\b")
     # 明確的檔案寫入 API。不含 replace/remove/dump 這類會出現在純記憶體運算的
-    # 泛用動詞——舊版把 open(x).read().replace(...) 誤判成寫入(codex 第二輪
-    # 實測命中,誤擋比漏擋更傷日常工作)。
-    # 2026-08-06(verifier 條件外風險 3)：白名單原本偏窄，實測 writeFile(非同步
+    # 泛用動詞——舊版把 open(x).read().replace(...) 誤判成寫入(實測命中,
+    # 誤擋比漏擋更傷日常工作)。
+    # 2026-08-06：白名單原本偏窄，實測 writeFile(非同步
     # 版)、shutil.copy、os.truncate 都寫得進去卻放行。收窄誤擋是對的方向，
     # 但名單要補齊常見寫入 API。
     WRITER_FUNC = (r"(?:write_text|write_bytes|writelines|write_?[Ff]ile(?:Sync)?|"
@@ -305,14 +305,14 @@ elif tool == "Bash":
     # 一行流會把外層 " 和內層 ' 錯配,擷到的是 open( 而不是 .env
     # (2026-08-05 測試實測命中)。
     # 反引號(template literal)也算引號:node 的 writeFileSync(`.env`,...)
-    # 舊版擷不到(codex 第二輪實測命中)。
+    # 舊版擷不到(實測命中)。
     QUOTED_LITERAL = re.compile(r"(['\"\x60])([^'\"\x60]*)\1")
 
     def interp_protected_hit(text):
         """直譯器一行流:找出受保護檔名的字面值,且該字面值的**鄰近脈絡**要有
         明確寫入跡象才算命中。
         用鄰近脈絡而非「整段任意位置出現寫入動詞」,是因為舊版把
-        print(open('.env').read().replace(...)) 這種純讀取誤擋(codex 第二輪)。
+        print(open('.env').read().replace(...)) 這種純讀取誤擋。
         走 protected_file() 單一權威,.example 豁免等規則只有一份實作。"""
         for m in QUOTED_LITERAL.finditer(text):
             lit = m.group(2)
@@ -343,7 +343,7 @@ elif tool == "Bash":
                 return hit
         return None
     # rm 目標白名單:先擋路徑穿越(含 ..),再錨定 /tmp、/private/tmp、$TMPDIR
-    # 開頭,或路徑「元件」等於 scratchpad(2026-07-31 codex 複審收緊:
+    # 開頭,或路徑「元件」等於 scratchpad(2026-07-31 收緊:
     # $TMPDIRTY、/x/scratchpad-prod 這類前綴相同的名稱不再放行)。
     TMP_ANCHOR = re.compile(r"^(/private)?/tmp(/|$)")
     TMPDIR_ANCHOR = re.compile(r"^\$(\{TMPDIR\}|TMPDIR)(/|$)")
@@ -641,7 +641,7 @@ elif tool == "Bash":
     segments = _build_segments(cmd)
     # 2026-12-21 第四批:以下 _HD2 … _hd_free 整段從第三批 A 之後搬到這裡(內容不變,
     # 只有 _strip_file_heredocs2 多一個 join 參數),讓第三批 A 用得到。
-    # 2026-12-21 第二批(code review 第 1–3 條):下方清庫比對用的 _strip_file_heredocs 有三個漏洞。原函式與 _db_cmd
+    # 2026-12-21 第二批(CR1–CR3):下方清庫比對用的 _strip_file_heredocs 有三個漏洞。原函式與 _db_cmd
     # 原樣保留,另算一份 _db_cmd2,下面的清庫比對兩份都跑(任一命中就擋),所以舊版擋的新版必擋。
     # (1) heredoc 在 $( )、<( )、>( )、子 shell ( ) 或 { } 群組裡,或同一行有 >( )/<( ),內文會被
     #     執行或轉手(mongosh --eval "$(cat <<'EOF' ... )"、cat <<'EOF' > >(redis-cli)),不略過。
@@ -654,7 +654,7 @@ elif tool == "Bash":
     # 誠實界線:群組追蹤不解析引號。引號內的 ( 會讓判斷偏向「不略過」(多查、可能誤擋);
     #     引號內的 ) 則可能提早關閉 $( 群組而漏查(例:"$(echo '//)'; cat <<'EOF' … EOF)")。
     #     另外外層指令判斷把 ( 當切點,同一行前面有 $(git …) 時會誤判為 git 而略過內文
-    #     (例:psql "$(git config …)" -c "$(cat <<'EOF' DROP SCHEMA … EOF)")。兩者 2026-12-21 驗收發現,未修。
+    #     (例:psql "$(git config …)" -c "$(cat <<'EOF' DROP SCHEMA … EOF)")。兩者 2026-12-21 實測確認,未修。
     _HD2 = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1(?=[\s;&|<>)]|$)")
     _GRP = re.compile(r"[$<>]\(|\(|\)|(?:(?<=[\s;&|])|^)\{(?=\s|$)|(?:(?<=[\s;])|^)\}")
 
@@ -723,7 +723,7 @@ elif tool == "Bash":
     # 沒有 << 時 _hd_raw 是 cmd,同原本的 else 分支)。
     _hd_raw = _strip_file_heredocs2(cmd, join=False) if "<<" in cmd else cmd
     _hd_free = _hd_raw.replace("\\\r\n", " ").replace("\\\n", " ")
-    # 2026-12-21 第三批 A(code review 第三輪,只修 agent 會自然寫出的 3 條):段首的 shell
+    # 2026-12-21 第三批 A(只修 agent 會自然寫出的 3 條):段首的 shell
     # 關鍵字(if x; then rm .env; fi、for …; do git restore package-lock.json; done、! rm .env、
     # else rm composer.lock)讓下面所有段首錨定的檢查(rm -rf、寫入指令、git reset/clean、刪除受保護檔、
     # git checkout/restore)都命不中。原有各段原樣保留;段首是關鍵字的,另把剝掉關鍵字(可重複,
@@ -739,7 +739,7 @@ elif tool == "Bash":
             if not m:
                 return s
             s = s[m.end():]
-    # 2026-12-21 第四批(第三輪 code review 發現的誤擋):寫檔 heredoc 的內文
+    # 2026-12-21 第四批(修第三批 A 的誤擋):寫檔 heredoc 的內文
     # (cat > clean.sh <<'EOF' … if [ -d dist ]; then rm -rf dist; fi … EOF、commit 訊息)
     # 不是被執行的指令,剝關鍵字的額外段只從「去掉寫檔 heredoc 內文」的文字產生
     # (略過規則同 _hd_free:cat/tee 寫檔、不在非 git 的 $( ) 等群組裡;bash <<'EOF' 這類
@@ -825,7 +825,7 @@ elif tool == "Bash":
         if WRITE_KEY.search(seg) and (WRITE_CMDS.search(seg) or WRITE_ABS.search(seg)):
             for tok in seg.split()[1:]:
                 # 選項不是寫入目標:rsync --exclude=.env 是排除樣式而非
-                # destination(codex 第二輪實測誤擋)。輸出類選項的值仍要查。
+                # destination(實測誤擋)。輸出類選項的值仍要查。
                 if tok.startswith("-") and not re.match(
                         r"--?(o|out|output|of|file|dest|destination|write)=", tok):
                     continue
@@ -911,7 +911,7 @@ elif tool == "Bash":
                 hit = sed_inplace_hit(seg)
                 if hit:
                     block(f"直接改寫受保護檔案({hit}):{seg[:80]}")
-    # 2026-12-21 疊加(repo review M1:rm/unlink 刪 lockfile 或 .env、git checkout 還原 lockfile
+    # 2026-12-21 疊加(M1:rm/unlink 刪 lockfile 或 .env、git checkout 還原 lockfile
     # 都放行,效果相同的 git restore 卻擋)。上面的逐段迴圈原文不動;這裡對同一份 segments
     # 另跑一遍,只會多擋、不會少擋。指令名不分大小寫(沿用 WRAP_CI/GIT_HEAD_CI),參數照舊。
     # 涵蓋:
@@ -935,7 +935,7 @@ elif tool == "Bash":
         except ValueError:
             return s.split()
 
-    # 2026-12-21 第二批(code review 第 5、6 條):一段文字裡有沒有刪除指令——不限開頭,
+    # 2026-12-21 第二批(CR5、CR6):一段文字裡有沒有刪除指令——不限開頭,
     # 也看 sh -c '...' 字串內層,路徑前綴(/usr/bin/trash)也算。只給 find -exec 與 xargs 判定用。
     DEL_WORD = re.compile(r"(?i)(?:^|[\s;&|('\"/])(?:rm|unlink|shred|srm|trash(?:-put)?|rmtrash|"
                           r"gio\s+(?:trash|remove))(?=[\s;&|)'\"]|$)")
@@ -1000,7 +1000,7 @@ elif tool == "Bash":
                                 break
                             if x.split("/")[-1].lower() in ("rm", "unlink", "shred"):
                                 deletes = True
-                        # 2026-12-21 第二批(第 5 條):其餘刪除指令(trash、srm、gio trash|remove)
+                        # 2026-12-21 第二批(CR5):其餘刪除指令(trash、srm、gio trash|remove)
                         # 與 sh -c 'rm "$1"' 內層。只放寬判定(多擋),上面的判定原樣保留。
                         _span = []
                         for x in expr[k + 1:]:
@@ -1015,7 +1015,7 @@ elif tool == "Bash":
                                 if not w.startswith("-") and protected_file(w)), None)
                     if hit:
                         block(f"find 刪除受保護檔案({hit}):{seg[:80]}")
-    # 2026-12-21 第二批(code review 第 6 條):管線把受保護檔名餵給 xargs 刪除
+    # 2026-12-21 第二批(CR6):管線把受保護檔名餵給 xargs 刪除
     # (find . -name .env -print0 | xargs -0 rm、ls package-lock.json | xargs rm -f)。
     # 判定:同一條管線裡 xargs 之後有刪除指令(DEL_WORD,含 sh -c 內層),且它**之前任一段**
     # 是 find/ls/echo/printf、參數或 -name 運算式點名受保護檔(中間夾 grep 過濾也算)。
@@ -1050,7 +1050,7 @@ elif tool == "Bash":
                         _fed = _prot_arg(_args[_n:], False)
                 elif _name in ("ls", "echo", "printf"):
                     _fed = _prot_arg(_args, True)
-    # 2026-12-21 第二批(code review 第 4 條):直譯器一行流不在整條指令開頭也要查
+    # 2026-12-21 第二批(CR4):直譯器一行流不在整條指令開頭也要查
     # (cd app && python3 -c "import os; os.remove('.env')")。任一段(同一份 segments)以直譯器
     # 開頭,就對整條指令跑下面同一組寫入/刪除判定(寫入沿用 interp_protected_hit、刪除沿用 DELETE_FUNC);
     # 原本「整條指令開頭」的判定原樣保留。段與字面值都取自 _hd_free(寫檔 heredoc 內文不算)。
@@ -1072,7 +1072,7 @@ elif tool == "Bash":
             block(f"直譯器一行流改寫受保護檔案({ihit}):{_hd_free[:80]}")
     # 直譯器一行流:對**整條指令**判定,不走分段器。分段器以 ; 切段且不解析
     # 引號,而 python3 -c "import x; open('.env','w')" 這種寫法極常見,
-    # 分段後受保護字面值會與 -c 落在不同段、判不出來(codex 第二輪實測命中)。
+    # 分段後受保護字面值會與 -c 落在不同段、判不出來(實測命中)。
     if INTERP.search(cmd.strip()):
         ihit = interp_protected_hit(cmd)
         if ihit:
@@ -1094,13 +1094,13 @@ elif tool == "Bash":
                         if p and protected_file(p)), None)
             if hit and re.search(DELETE_FUNC + r"\s*\(?\s*$", cmd[max(0, m.start() - 60):m.start()]):
                 block(f"直譯器一行流刪除受保護檔案({hit}):{cmd[:80]}")
-    if _interp_seg:      # 2026-12-21 第二批(第 4 條):同上,對 _hd_free 判定
+    if _interp_seg:      # 2026-12-21 第二批(CR4):同上,對 _hd_free 判定
         for m in QUOTED_LITERAL.finditer(_hd_free):
             hit = next((p for p in re.split(r"[\s,()\[\]]+", m.group(2))
                         if p and protected_file(p)), None)
             if hit and re.search(DELETE_FUNC + r"\s*\(?\s*$", _hd_free[max(0, m.start() - 60):m.start()]):
                 block(f"直譯器一行流刪除受保護檔案({hit}):{_hd_free[:80]}")
-    # 2026-12-21 第三批 B(code review 第三輪):直譯器從 heredoc 或 here-string 讀程式
+    # 2026-12-21 第三批 B:直譯器從 heredoc 或 here-string 讀程式
     # (python3 - <<'EOF' … os.remove('.env') … EOF、node <<'EOF' … rmSync('.env') … EOF、
     # python3 <<< "…")。上面只認 -c/-e。這裡找出「段首是直譯器(python*/perl/ruby/node/php),
     # 後面只有旗標(-c/-e/-m 除外,那時 heredoc 是資料)、可選的單獨 - 與其參數,接著 <<TAG 或 <<<」
@@ -1193,7 +1193,7 @@ elif tool == "Bash":
     if re.search(r"\b(drop\s+(table|database|collection))\b", cmd, re.I) or \
        re.search(r"\btruncate\s+(?:table\s+)?(?!-)[\"'\x60]?[A-Za-z_]", cmd, re.I):
         block("DROP/TRUNCATE 資料表")
-    # 2026-12-21 疊加(repo review M2):上面只認 SQL 字面;其中 drop collection 不是任何真實 Mongo
+    # 2026-12-21 疊加(M2):上面只認 SQL 字面;其中 drop collection 不是任何真實 Mongo
     # 語法,Mongo 與各框架的清庫/清表指令原本全部放行。以下對整條指令(續行先接起)比對,
     # 引號裡提及也會誤擋(同 DROP 的已知取捨)。只擋「刪表、刪庫、清空整庫、整表清空、
     # 回滾 migration(down 通常 drop 表或欄位)」;deleteMany({})、DELETE FROM 不帶 WHERE、
@@ -1262,7 +1262,7 @@ elif tool == "Bash":
     for _pat, _label in DB_WIPE_CS:
         if re.search(_pat, _db_cmd):
             block(f"刪除或清空資料庫/資料表({_label})")
-    # 2026-12-21 第二批(code review 第 1–3 條):同一組比對對 _db_cmd2 再跑一遍(兩份相同就省略)。
+    # 2026-12-21 第二批(CR1–CR3):同一組比對對 _db_cmd2 再跑一遍(兩份相同就省略)。
     if _db_cmd2 != _db_cmd:
         for _pat, _label in DB_WIPE_I:
             if re.search(_pat, _db_cmd2, re.I):
@@ -1298,7 +1298,7 @@ elif tool == "Bash":
         for _pat, _label in DB_WIPE_LARAVEL:
             if re.search(_pat, _src, re.I):
                 block(f"刪除或清空資料庫/資料表({_label})")
-    # 2026-12-21 第三批 C(code review 第三輪):Blueprint 閉包裡的 drop——Schema::table('users',
+    # 2026-12-21 第三批 C:Blueprint 閉包裡的 drop——Schema::table('users',
     # function ($t) { $t->drop(); })、Schema::connection('mongodb')->table('x', fn($c) => $c->drop())、
     # $t->dropIfExists()。上面的 Schema::…->drop* 規則只看 Schema 鏈本身。這裡找 Schema::table( 或
     # Schema::<方法>(..)->table( 的參數列(依括號配對找到對應的 ),最多 4000 字,可跨行),參數列內

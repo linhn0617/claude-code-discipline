@@ -131,7 +131,7 @@ for event, matcher, script, timeout in WANTED:
 # O_CREAT|O_EXCL 開檔,不跟隨 symlink。
 import tempfile
 _fd, tmp_path = tempfile.mkstemp(prefix=".setup-tmp-", dir=os.path.dirname(path) or ".")
-# 2026-08-06(codex 第二輪)：中途失敗（磁碟滿、中斷、chmod 失敗）會留下
+# 2026-08-06：中途失敗（磁碟滿、中斷、chmod 失敗）會留下
 # .setup-tmp-XXXX 垃圾檔，舊版固定檔名至少會被下次覆用，mkstemp 每次都是新的。
 # 用 try/finally 確保只有成功 replace 之後才放手。
 _replaced = False

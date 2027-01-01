@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stop hook 收工品質門(2026-07-05;2026-07-31 三路 review 修補:
+# Stop hook 收工品質門(2026-07-05;2026-07-31 修補:
 # edits_code 與 verified 改為時序判定——只有「嚴格發生在最後一次改碼區塊
 # 之後」(區塊序號 >)的驗證事件才算數,防止「先測後改」繞過)。
 # 概念取自社群 fable-harness 的 verify_gate,依本機 transcript 實際格式重寫,
@@ -81,11 +81,11 @@ CODE_EXT = {".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".go", ".php", ".rb",
             ".sh", ".sql", ".vue", ".scala", ".ex", ".exs", ".ipynb",
             # 2026-08-06 補:設定與基礎設施類。改壞它們的後果不比改壞程式碼小
             # (CI/CD、部署、容器),但舊版完全不觸發驗證要求
-            # (2026-08-04 三路 review 實測;本輪修補自己動到的正是這類檔案)。
+            # (2026-08-04 實測;這次修補自己動到的正是這類檔案)。
             ".json", ".yaml", ".yml", ".toml", ".tf", ".tfvars", ".hcl",
             ".gradle", ".css", ".scss",
-            # 2026-08-06：與 global-contract.md 的 paths: 分類對齊（codex 第二輪
-            # 指出兩邊各有對方沒有的類型）
+            # 2026-08-06：與 global-contract.md 的 paths: 分類對齊
+            # （兩邊各有對方沒有的類型）
             ".html", ".cjs", ".mts", ".cts", ".rake", ".bash", ".zsh"}
 # 無副檔名但屬設定/建置的檔案,用 basename 比對
 CODE_BASENAMES = {"dockerfile", "makefile", "justfile", "procfile", "rakefile",
@@ -158,11 +158,11 @@ def is_verifiable_edit(path):
 # 已知設計取捨(soft gate 可接受):只驗「跑過」不驗「通過」。
 # 2026-10-20:經 Bash heredoc/sed/python 寫碼改由下方「狀態判定」接住(見 state_edit_time)。
 # 直譯器旗標只收不改變「會執行」的那些(-I/-Ilib -u -B -E -O -x -e);-n(只查語法)、-c、-s(讀 stdin)不算跑測試
-# (commit 前 code-review:放寬成任意旗標後 `bash -n tests/x_test.sh` 也被當成跑過測試)。
+# (放寬成任意旗標後 `bash -n tests/x_test.sh` 也被當成跑過測試)。
 # 2026-10-21:前綴補 timeout/gtimeout N；
 # 只吃 timeout 的旗標與時長,後面仍要接得上測試指令,`timeout 700 echo npm test` 不算。
-# 同日第二輪:帶值的旗標(-k 5、-s KILL)不得被當成「無值旗標＋時長」,`timeout -k 5 pytest` 不算(timeout 回 125、沒跑)。
-# commit 前 code-review:GNU 長選項可縮寫(--kill 5、--k 5、--sig 9 都是帶值),--k*/--s* 一律當帶值旗標;
+# 同日:帶值的旗標(-k 5、-s KILL)不得被當成「無值旗標＋時長」,`timeout -k 5 pytest` 不算(timeout 回 125、沒跑)。
+# GNU 長選項可縮寫(--kill 5、--k 5、--sig 9 都是帶值),--k*/--s* 一律當帶值旗標;
 # 合併短選項(-vk 5)會被誤判成沒跑而擋一次,屬已知取捨。
 TEST_RE = re.compile(
     r"^(?:[\w./-]*/)?(?:sudo\s+|command\s+|env\s+\w+=\S*\s+|bundle\s+exec\s+|uv\s+run\s+|poetry\s+run\s+|"
@@ -181,16 +181,16 @@ _HARNESS_KINDS = frozenset({"task-notification", "peer", "coordinator", "auto-co
 
 def is_real_user_msg(e):
     """真實使用者訊息(排除 tool_result 偽裝的 user entry，以及 harness 代送的 user entry)。
-    2026-11-03 verifier 抓到、假 transcript 實證：背景 subagent 的 task-notification、subagent 回報
+    2026-11-03 假 transcript 實證：背景 subagent 的 task-notification、subagent 回報
     （agent-message，origin.kind "peer"）、auto-continuation 都是 type user＋content 字串，舊判法把它們
     當成新一輪起點，通知之前的改碼整個看不到而放行。三種結構欄位判非真人：isMeta 為真（Skill 內容注入、
-    Stop hook feedback、peer 回報——模型自己叫 skill 就能製造一筆，11-03 code-review 實證可繞）、
+    Stop hook feedback、peer 回報——模型自己叫 skill 就能製造一筆，11-03 實證可繞）、
     isCompactSummary 為真（輪中 auto-compact 的摘要）、origin.kind 在已知 harness 來源表（下表）。
     不認得的 kind 與沒有 origin 的舊格式（/command 輸出、<bash-input>、使用者手打 /compact）都當真人訊息
-    ——fail-open 方向：IDE／remote 等來源的真人訊息帶什麼 kind 本機無樣本（verifier 11-03），
+    ——fail-open 方向：IDE／remote 等來源的真人訊息帶什麼 kind 本機無樣本（11-03），
     若只認 "human"，它們會讓整個 session 不切輪、每次收工誤擋。代價：harness 新增的代送 kind 要補進表
     並同步改 gate-tests 2e（它固化「未知 kind 當真人」）。kind 不是字串時不查表（查表會 TypeError →
-    外層 except 整個 gate 放行，11-03 code-review）。"""
+    外層 except 整個 gate 放行，11-03）。"""
     if e.get("type") != "user" or e.get("isMeta") or e.get("isCompactSummary"):
         return False
     origin = e.get("origin")
@@ -206,7 +206,7 @@ def is_real_user_msg(e):
     return False
 
 # 時序判定:對每個 tool_use 區塊配置遞增序號(含同一則 assistant 訊息內
-# 的多個區塊——區塊在訊息裡本就依序執行,2026-07-31 codex 複審修正:
+# 的多個區塊——區塊在訊息裡本就依序執行,2026-07-31 修正:
 # 舊版同訊息共用 entry 索引,「同訊息先測後改」會被 >= 誤判為已驗證)。
 # 只有 last_verify_idx > last_edit_idx(驗證嚴格發生在最後一次改碼之後)
 # 才算 verified。
@@ -239,10 +239,10 @@ def _under_git(d):
 
 
 def state_edit_time(since, cwd, include_gov):
-    """2026-10-20(codex 全面 review)：狀態判定。工具名當代理會漏掉 Bash 寫檔，改看實際
+    """2026-10-20：狀態判定。工具名當代理會漏掉 Bash 寫檔，改看實際
     檔案：cwd 所在 repo 與 GOV_ROOT 裡未提交（含未追蹤）、可驗證、mtime 晚於 since 的檔，
     回傳其中最新的 mtime；沒有或 git 失敗 → None（fail-open）。
-    GOV_ROOT 只在 include_gov（本輪工具輸入提到過它）時掃——commit 前 code-review：一律掃的話，
+    GOV_ROOT 只在 include_gov（本輪工具輸入提到過它）時掃——一律掃的話，
     另一個 session 正在改規則檔，這個沒碰 ~/.claude 的 session 收工也會被擋。"""
     # errors=surrogateescape：Linux 的檔名可以含非 UTF-8 位元組，strict 會丟例外、整個狀態判定放行
     roots = []
@@ -304,7 +304,7 @@ user_ts = None
 result_ts = {}           # tool_use_id → tool_result 的時間戳（指令跑完的時間）
 touches_gov = False      # 本輪會改東西的工具輸入是否提到 .claude（決定狀態判定要不要掃 GOV_ROOT）
 # 刻意寬：任何獨立的 `.claude` 路徑成分都算（含 cwd=HOME 時的相對路徑、"$HOME"/.claude、
-# D=.claude；verifier 實測只認 ~/$HOME 前綴時漏 8 種）。專案層 .claude/ 也會命中→多掃，方向保守。
+# D=.claude；實測只認 ~/$HOME 前綴時漏 8 種）。專案層 .claude/ 也會命中→多掃，方向保守。
 # 仍漏：字串拼接（'.cla'+'ude'）、派工 prompt 沒寫路徑——此時退回只看 cwd repo（已知缺口）。
 _GOV_MENTION = re.compile(r"(?<![\w.-])\.claude(?![\w.-])|" + re.escape(GOV_ROOT) + r"(?![\w.-])")
 _GOV_WRITERS = ("Bash", "Edit", "Write", "NotebookEdit", "Agent", "Task")
@@ -365,11 +365,11 @@ try:
             elif name in ("Agent", "Task"):
                 # 2026-08-05:改讀 subagent_type 精確欄位。舊版對整包 input 做
                 # 子字串比對,任何「提到」verifier/驗收字樣的無關派工都被當成
-                # 已驗收(2026-08-04 三路 review 實測,連「不要用 verifier」
+                # 已驗收(2026-08-04 實測,連「不要用 verifier」
                 # 這種否定句也算過)。dispatch.md 第 7 節允許 general-purpose
                 # 代打驗收,故保留一條窄路徑:只看 description 這個短標籤欄位,
                 # 不看整包 prompt——降低誤判但不封死合法用法。
-                # 2026-08-06(codex 第二輪)：只認 subagent_type == "verifier"。
+                # 2026-08-06：只認 subagent_type == "verifier"。
                 # 舊版另開一條「general-purpose + description 含驗收/verif」的窄路，
                 # 但 description 是自由文字，"verification skipped" 也含 verif，
                 # 等於留了一個字串就能關掉的門。改成只認 agent 型別這個結構性欄位。

@@ -35,7 +35,7 @@ LAST=0
 if [ -f "$TIMESTAMP_FILE" ]; then
   LAST=$(cat "$TIMESTAMP_FILE" 2>/dev/null || echo 0)
 fi
-# 2026-08-07(Phase 4 #15)：不再用 last-start 當節流依據。
+# 2026-08-07：不再用 last-start 當節流依據。
 # 舊版取 max(last-run, last-start)，於是掃描一旦 crash（只留下 last-start、
 # 沒有 last-run），接下來 24 小時都會被判成「剛跑過」而不重試——一次崩潰
 # 換來一整天沒有供應鏈掃描，且完全無聲。
@@ -51,7 +51,7 @@ _scan_running() {
   kill -0 "$pid" 2>/dev/null
 }
 # 2026-08-05:時間戳檔內容進算術前必先驗證為純十進位。bash 對 $(( )) 內的
-# 字串會遞迴求值,內容如 a[$(cmd)] 會執行 cmd(主對話 bash 3.2.57 實測確認),
+# 字串會遞迴求值,內容如 a[$(cmd)] 會執行 cmd(bash 3.2.57 實測確認),
 # 被污染的套件或失控 agent 只要能寫這兩個檔就能在每次 SessionStart 執行指令。
 # 非數字一律歸零 = 視為「從未掃描」,fail-safe 方向(立刻重掃,不是永久跳過)。
 # 2026-08-06：純數字不等於合法十進位——bash 把前導零當八進位，
@@ -83,7 +83,7 @@ elif [ "$AGE" -gt 86400 ] || [ "$REF" -eq 0 ]; then
 fi
 
 # Print alerts from the most recently published scan.
-# 2026-08-07(Phase 4 #21)：告警內含來自第三方專案的檔案路徑（目錄名與檔名，換行、CR 換成 ?，其餘控制字元在這裡剝掉）——
+# 2026-08-07：告警內含來自第三方專案的檔案路徑（目錄名與檔名，換行、CR 換成 ?，其餘控制字元在這裡剝掉）——
 # 那是不可信內容。其他來自外部的只有 lockfile 的版本號（符合固定格式才印）與 npm／pnpm audit
 # 回報的漏洞數（只收數字）；2026-12-30 起套件名只印掃描清單寫死的字，registry 告警不印值。惡意檔名可以夾帶針對 AI 的指令，經由這個「可信
 # 的」hook 洗進 SessionStart context（security.md §1 明列工具輸出裡的自然語言

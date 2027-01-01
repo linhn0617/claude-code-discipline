@@ -5,7 +5,7 @@ export LC_ALL=C
 # Daily supply-chain attack scan
 # Scans $HOME (not the entire machine) for known Shai-Hulud / npm supply-chain IoCs
 # 2026-08-07: 原註解寫 "entire machine" 與 SCAN_ROOT="$HOME" 矛盾，且它是 README
-# 那句不實宣稱的源頭——改對 README 而不改這裡，下一輪重寫文件的人照樣會被帶偏。
+# 那句不實宣稱的源頭——改對 README 而不改這裡，之後重寫文件的人照樣會被帶偏。
 # Writes alerts to ~/.claude/security-scan-alerts.txt, full log to ~/.claude/security-scan.log
 
 # 樣式裡的 shai.{0,4}hulud：LC_ALL=C 下 . 只吃一個位元組，中間夾一個多位元組字元（例如 U+2011 連字號）最多要 4 個。
@@ -13,7 +13,7 @@ set +e
 SCAN_ROOT="$HOME"
 LOG_FINAL="$HOME/.claude/security-scan.log"
 ALERTS_FINAL="$HOME/.claude/security-scan-alerts.txt"
-# 2026-08-07(Phase 4 #13)：掃描期間寫 .partial，全部跑完才原子換上。
+# 2026-08-07：掃描期間寫 .partial，全部跑完才原子換上。
 # 舊版一開始就 truncate 正式檔：長掃描期間開的 session 看不到任何舊告警，
 # 中途 crash 更是永久丟失上一輪結果（告警檔是這個防線唯一的輸出）。
 LOG="$LOG_FINAL.partial"
@@ -30,7 +30,7 @@ STALE_LOCK_SECONDS=$((2 * 3600))
 HARD_STALE_SECONDS=$((12 * 3600))
 SCAN_DEGRADED=0   # 任一必要階段失敗即置 1；為 1 時不寫完成時間戳（下輪會重試）
 
-# 2026-08-07(Phase 4 #14)：狀態檔不得是 symlink。被污染的套件或失控 agent
+# 2026-08-07：狀態檔不得是 symlink。被污染的套件或失控 agent
 # 只要在這些可預測路徑放 symlink，掃描就會沿著它截斷任意檔案，或讓
 # SessionStart 把攻擊者選定的檔案內容當成告警印出來。
 # 這些檔案全部由本腳本擁有，發現 symlink 一律移除並記錄（不是使用者的資產）。
@@ -77,7 +77,7 @@ acquire_lock() {
     local now age
     now=$(date +%s)
     age=$(( now - $(_lock_mtime "$LOCK_DIR") ))
-    # 2026-08-07(Phase 4 #35)：先看 owner 還活著沒。舊版純靠 mtime，
+    # 2026-08-07：先看 owner 還活著沒。舊版純靠 mtime，
     # 一個跑超過 2 小時的正常掃描會被誤判成陳舊鎖而遭回收，於是兩份掃描
     # 同時寫同一份 log/alerts。活著就放棄本輪，死了才回收。
     #
@@ -169,7 +169,7 @@ _grep_text() {
   { LANGUAGE=en grep "$@" 2>&1 >&3 | LC_ALL=C grep 'binary file matches$'; } 3>&1
 }
 
-# 2026-08-07(Phase 4 #17)：set +e 讓失敗階段靜默跳過，卻照樣寫完成時間戳
+# 2026-08-07：set +e 讓失敗階段靜默跳過，卻照樣寫完成時間戳
 # ——結果是「零告警的假成功」再節流 24 小時。必要工具缺席即標記降級。
 degrade() {
   SCAN_DEGRADED=1
@@ -328,7 +328,7 @@ find "$SCAN_ROOT" -type f \( -name "requirements*.txt" -o -name "Pipfile" -o -na
      -o -name "pyproject.toml" -o -name "poetry.lock" -o -name "uv.lock" \) \
      -not -path "*/Library/*" -not -path "*/.Trash/*" -not -path "*/site-packages/*" \
      -print0 2>/dev/null | while IFS= read -r -d '' f; do
-  # 2026-08-07(Phase 4 #19)：舊版兩條 regex 漏很多真實寫法——
+  # 2026-08-07：舊版兩條 regex 漏很多真實寫法——
   #   requirements: `mistralai==1.0` 有涵蓋，但 `mistral_ai` / `Mistralai` 沒有
   #     （PyPI 名稱正規化把 -、_、. 視為等價且不分大小寫）
   #   pyproject 陣列: `"mistralai>=1.0"` 不符 ['"]name['"]（引號內還有版本號）
@@ -355,7 +355,7 @@ find "$SCAN_ROOT" -type f \( -name "requirements*.txt" -o -name "Pipfile" -o -na
   _has_nul "$f" && alert "含 NUL 位元組、無法可靠檢查，請人工檢查: $f"
 done
 
-# 5c. Lockfile scan — catches transitive dependencies (per-entry, 2026-07-31 深修)
+# 5c. Lockfile scan — catches transitive dependencies (per-entry, 2026-07-31)
 info "Scanning lockfiles for transitive deps in affected families (per-entry)..."
 # Known clean SRI tokens (mistralai 1.10.0 / 1.14.1) — full "algo-base64" form,
 # '|' 分隔(base64 字母表不含 '|',分隔安全)。純字面值,不再是 regex,不需要
@@ -504,7 +504,7 @@ try:
             lines = f.read().splitlines()
         # Matches "  /@scope/name@1.2.3:", "  '@scope/name@1.2.3':", "  name@1.2.3:"
         # (v5/v6/v9 key styles). Best-effort — no YAML lib available (stdlib-only).
-        # 2026-08-07(Phase 4 #18)：補 pnpm v5 的 `/@scope/name/1.2.3:` 形態
+        # 2026-08-07：補 pnpm v5 的 `/@scope/name/1.2.3:` 形態
         # （版本用斜線分隔，不是 @）。舊版只認 @ 形態，v5 lockfile 整份漏掉。
         key_re = re.compile(
             r"^\s*['\"]?/?(?P<name>@?[^@'\"\s:]+(?:/[^@'\"\s:]+)?)@(?P<version>[^:'\"\s]+)['\"]?:\s*$"
@@ -558,7 +558,7 @@ try:
                 integrity = ""
                 key_indent = _indent(lines[i])
                 j = i + 1
-                # 2026-08-07(Phase 4 #18)：只掃「屬於本條目」的縮排區塊。
+                # 2026-08-07：只掃「屬於本條目」的縮排區塊。
                 # 舊版一路往下掃到找到第一個 integrity 為止，跨過了下一個同層
                 # 條目——被投毒的條目會繼承後面某個乾淨套件的 SRI，於是被
                 # all-tokens-clean 判定誤抑制（漏報，最壞的一種錯）。
@@ -595,7 +595,7 @@ except Exception as e:
     emit(f"PARSE_FAILED:{e.__class__.__name__}: {e}")
     sys.exit(0)
 
-# 2026-08-07(Phase 4 #18)：解析出零條目時要當成失敗。舊版靜默回傳空結果，
+# 2026-08-07：解析出零條目時要當成失敗。舊版靜默回傳空結果，
 # bash 端看不到失敗訊息就不會走保守 fallback，等於把「parser 看不懂這個
 # 格式」誤報成「這個 lockfile 乾淨」。
 if not entries:
@@ -785,7 +785,7 @@ audit_project() {
   local project_dir="$1"
   local tool="$2"
   local cache_key
-  # 2026-08-07(Phase 4 #20)：key 要綁 tool 與 lockfile 內容雜湊。舊版只用專案
+  # 2026-08-07：key 要綁 tool 與 lockfile 內容雜湊。舊版只用專案
   # 路徑，於是 (a) audit 完隔一秒改 lockfile 也要等七天才重掃、(b) 同一目錄下的
   # npm 與 pnpm 互相蓋掉對方的快取（先跑的那個讓後跑的整整七天不掃）。
   local lock_sig=""
